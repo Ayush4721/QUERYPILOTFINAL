@@ -1546,7 +1546,7 @@ class DatasetManager:
         history_sql: str,
         materialization_sql: str,
         source_tables: list[str],
-        source_names: list[str],
+        dataset_name: str,
         result_limit: int,
         timeout_seconds: int,
     ) -> dict[str, Any]:
@@ -1570,11 +1570,11 @@ class DatasetManager:
                     "Only a current successful SELECT result can be materialized."
                 )
 
-            table_name = self._next_table_name(
-                connection,
-                f"joined_result_{query_id.replace('-', '')[:8]}",
-            )
-            source_name = f"Joined result from {', '.join(source_names)}"
+            table_name_hint = re.sub(
+                r"[^a-zA-Z0-9]+", "_", dataset_name
+            ).strip("_").lower() or "dataset"
+            table_name = self._next_table_name(connection, table_name_hint)
+            source_name = dataset_name
             quoted_table = self._quote_identifier(table_name)
             connection.execute("BEGIN TRANSACTION")
             try:

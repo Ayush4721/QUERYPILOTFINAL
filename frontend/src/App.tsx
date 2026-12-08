@@ -20,6 +20,8 @@ import {
 } from "./services/api";
 import ClarificationInput from "./components/ClarificationInput";
 import FuzzySuggestionPicker from "./components/FuzzySuggestionPicker";
+import ThemeToggle from "./ThemeToggle";
+import DatasetPicker from "./DatasetPicker";
 
 const VisualizationStudio = lazy(
   () => import("./components/VisualizationStudio"),
@@ -704,7 +706,10 @@ export default function App() {
             <p className="eyebrow">WORKSPACE / {workspaceId.slice(0, 8).toUpperCase()}</p>
             <h1>{activePage}</h1>
           </div>
-          <button className="icon-button" aria-label="Notifications">N</button>
+          <div className="topbar-actions">
+            <ThemeToggle />
+            <button className="icon-button" aria-label="Notifications">N</button>
+          </div>
         </header>
 
         {activePage === "Query Workspace" ? (
@@ -1235,23 +1240,13 @@ function QueryWorkspace({
       <div className="workspace-controls">
         <div className="dataset-context">
           <label htmlFor="active-dataset">Active dataset</label>
-          <select
+          <DatasetPicker
             id="active-dataset"
+            datasets={datasets}
             value={activeTable}
-            disabled={datasets.length === 0 || asking || confirmingMutation || materializing}
-            onChange={(event) => onActiveTableChange(event.target.value)}
-          >
-            {datasets.length === 0 && (
-              <option value="">Upload a dataset to begin</option>
-            )}
-            {datasets.map((dataset) => (
-              <option key={dataset.table_name} value={dataset.table_name}>
-                {dataset.file_format === "JOINED"
-                  ? `${dataset.source_name} · joined copy (${dataset.table_name})`
-                  : `${dataset.source_name} (${dataset.table_name})`}
-              </option>
-            ))}
-          </select>
+            disabled={asking || confirmingMutation || materializing}
+            onChange={onActiveTableChange}
+          />
           <div className="query-tables">
             <span>Available tables</span>
             {datasets.map((dataset) => (

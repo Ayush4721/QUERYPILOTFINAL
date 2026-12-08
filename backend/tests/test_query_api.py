@@ -1331,11 +1331,13 @@ def test_joined_result_materializes_all_rows_for_crud_and_download(
     preview = client.post(
         "/api/query/materialize-preview",
         headers=HEADERS,
-        json={"query_id": query["query_id"]},
+        json={"query_id": query["query_id"], "name": "Customer Orders!"},
     )
     assert preview.status_code == 200, preview.json()
     preview_result = preview.json()
     dataset = preview_result["dataset"]
+    assert dataset["table_name"] == "customer_orders"
+    assert dataset["source_name"] == "Customer Orders!"
     assert dataset["row_count"] == 3
     assert dataset["file_format"] == "JOINED"
     assert dataset["source_tables"] == ["customers", "orders"]
@@ -1352,6 +1354,7 @@ def test_joined_result_materializes_all_rows_for_crud_and_download(
     )
     assert confirmed.status_code == 200, confirmed.json()
     assert confirmed.json()["table_name"] == dataset["table_name"]
+    assert confirmed.json()["source_name"] == "Customer Orders!"
     assert confirmed.json()["row_count"] == 3
 
     write_stub = StubGeminiService(

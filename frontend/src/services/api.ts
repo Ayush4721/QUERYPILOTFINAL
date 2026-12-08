@@ -243,13 +243,13 @@ export const api = {
         selected_value: selectedValue,
       }),
     }),
-  previewQueryMaterialization: (queryId: string) =>
+  previewQueryMaterialization: (queryId: string, name: string) =>
     request<DatasetMaterializationPreview>(
       "/api/query/materialize-preview",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query_id: queryId }),
+        body: JSON.stringify({ query_id: queryId, name }),
       },
     ),
   confirmQueryMaterialization: (confirmationToken: string) =>

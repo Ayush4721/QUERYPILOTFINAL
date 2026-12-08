@@ -48,6 +48,15 @@ class DatasetDeletionPreview(BaseModel):
 
 class QueryMaterializationRequest(BaseModel):
     query_id: UUID
+    name: str = Field(default="joined_data", min_length=1, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def name_must_not_be_blank(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("Dataset name must not be blank.")
+        return name
 
 
 class DatasetMaterializationPreview(BaseModel):

@@ -207,6 +207,8 @@ worksheet row count.
   table as Excel.
 - `POST /api/query/materialize-preview` — preview a successful joined SELECT as
   a separate generated dataset and receive a short-lived confirmation token.
+  Include an optional `name` (maximum 100 characters) to choose its dataset
+  name; spaces and punctuation are converted to underscores for the table name.
 - `POST /api/query/materialize-confirm` — create and register the full joined
   result using `{"confirmation_token":"..."}`.
 

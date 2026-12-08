@@ -810,11 +810,6 @@ def preview_query_materialization(
             source_table_name = str(source_table)
             if source_table_name not in source_tables:
                 source_tables.append(source_table_name)
-    source_names = [
-        str(schema_by_table.get(table_name.casefold(), {}).get("source_name", table_name))
-        for table_name in source_tables
-    ]
-
     deadline = time.monotonic() + settings.query_timeout_seconds
     try:
         _validate_join_profiles(
@@ -829,7 +824,7 @@ def preview_query_materialization(
             history["sql"],
             validated.materialization_sql,
             source_tables,
-            source_names,
+            request.name,
             min(settings.query_result_limit, 20),
             remaining,
         )
