@@ -1,15 +1,21 @@
+import json
 import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+import duckdb
 from sqlglot import exp, parse
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
 BLOCKED_FUNCTIONS = {
     "current_setting",
+    "csv_scan",
+    "duckdb_secret",
     "getenv",
     "glob",
+    "httpfs",
     "http_get",
     "http_post",
     "mysql_scan",
@@ -30,6 +36,10 @@ BLOCKED_FUNCTIONS = {
     "read_text",
     "read_xlsx",
     "sqlite_scan",
+    "parquet_scan",
+    "pragma_database_list",
+    "sqlite_master",
+    "write_csv",
 }
 
 SAFE_CREATE_TYPES = {
@@ -65,6 +75,22 @@ RESERVED_TABLE_PREFIXES = (
 
 class SQLValidationError(ValueError):
     """Raised when SQL falls outside the supported workspace policy."""
+
+
+class SqlParseError(SQLValidationError):
+    """Raised when SQL is invalid or contains more than one statement."""
+
+
+class UnauthorizedAccessError(SQLValidationError):
+    """Raised when SQL touches data or capabilities outside workspace policy."""
+
+
+class UnsupportedFeatureError(SQLValidationError):
+    """Raised when valid DuckDB SQL cannot be safely analyzed."""
+
+
+class ColumnResolutionError(SQLValidationError):
+    """Raised when a column reference cannot be resolved in its query scope."""
 
 
 class JoinAmbiguityError(SQLValidationError):
@@ -249,10 +275,303 @@ def _flatten_join_equalities(node: exp.Expression) -> list[exp.EQ]:
     )
 
 
+def _is_path_or_system_table(table: exp.Table) -> bool:
+    name = table.name.casefold()
+    if (
+        name.startswith(RESERVED_TABLE_PREFIXES)
+        or name.startswith(("http://", "https://", "s3://", "file://"))
+        or "/" in name
+        or "\\" in name
+        or re.match(r"^[a-z]:", name)
+        or re.search(r"\.(?:csv|tsv|parquet|json|jsonl|ndjson|xlsx?|db)$", name)
+    ):
+        return True
+    return name in {
+        "information_schema",
+        "pg_catalog",
+        "sqlite_master",
+        "sqlite_schema",
+        "duckdb_databases",
+        "duckdb_tables",
+        "duckdb_columns",
+        "duckdb_views",
+        "duckdb_settings",
+        "system",
+    }
+
+
+def _source_alias_columns(expression: exp.Expression) -> list[str]:
+    alias = expression.args.get("alias")
+    if isinstance(alias, exp.TableAlias):
+        names = [column.name.casefold() for column in alias.args.get("columns") or []]
+        if names:
+            return names
+    if isinstance(expression, exp.Values):
+        first_row = next(iter(expression.expressions), None)
+        if isinstance(first_row, exp.Tuple):
+            return [f"column{index}" for index in range(len(first_row.expressions))]
+    if isinstance(expression, exp.Unnest):
+        return ["unnest"]
+    return []
+
+
+def _pivoted_columns(
+    source_columns: list[str], node: exp.Expression
+) -> list[str]:
+    result = list(source_columns)
+    for pivot in node.args.get("pivots") or []:
+        if not isinstance(pivot, exp.Pivot):
+            return ["*"]
+        if pivot.args.get("unpivot"):
+            field = next(iter(pivot.args.get("fields") or []), None)
+            if not isinstance(field, exp.In):
+                return ["*"]
+            unpivoted = {
+                expression.name.casefold()
+                for expression in field.expressions
+                if isinstance(expression, (exp.Column, exp.Identifier))
+            }
+            key_name = field.this.name.casefold()
+            value_names = [
+                expression.alias_or_name.casefold()
+                for expression in pivot.args.get("expressions") or []
+                if expression.alias_or_name
+            ]
+            result = [name for name in result if name not in unpivoted]
+            result.extend([key_name, *value_names])
+            continue
+
+        consumed = {
+            field.this.name.casefold()
+            for field in pivot.args.get("fields") or []
+            if isinstance(field, exp.In) and isinstance(field.this, exp.Column)
+        }
+        consumed.update(
+            column.name.casefold()
+            for expression in pivot.args.get("expressions") or []
+            for column in expression.find_all(exp.Column)
+        )
+        generated = [
+            column.name.casefold()
+            for column in pivot.args.get("columns") or []
+            if isinstance(column, exp.Identifier)
+        ]
+        if not generated:
+            return ["*"]
+        result = [name for name in result if name not in consumed]
+        result.extend(generated)
+    return result
+
+
+def _scope_output_columns(
+    scope: Scope,
+    source_columns: dict[str, list[str]],
+    star_columns: dict[str, list[str]],
+) -> list[str]:
+    query = scope.expression
+    if isinstance(query, exp.Values):
+        return _source_alias_columns(query)
+
+    projections = getattr(query, "expressions", [])
+    output: list[str] = []
+    for projection in projections:
+        if isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and projection.is_star
+        ):
+            qualifier = (
+                projection.table.casefold()
+                if isinstance(projection, exp.Column)
+                else ""
+            )
+            star = projection.this if isinstance(projection, exp.Column) else projection
+            excluded = {
+                column.name.casefold()
+                for column in star.args.get("except_") or []
+                if isinstance(column, exp.Column)
+            }
+            aliases = (
+                [qualifier]
+                if qualifier
+                else list(source_columns)
+            )
+            for alias in aliases:
+                output.extend(
+                    name
+                    for name in star_columns.get(
+                        alias, source_columns.get(alias, [])
+                    )
+                    if name not in excluded
+                )
+            continue
+        name = projection.alias_or_name.casefold()
+        if name:
+            output.append(name)
+
+    if output:
+        return output
+    return [
+        name.casefold()
+        for name in getattr(query, "named_selects", [])
+        if name and name != "*"
+    ]
+
+
+def _columns_in_scope(scope: Scope) -> list[exp.Column]:
+    query_types = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Values)
+    columns = []
+    for column in scope.expression.find_all(exp.Column):
+        parent = column.parent
+        while parent is not None and not isinstance(parent, query_types):
+            parent = parent.parent
+        if parent is scope.expression:
+            columns.append(column)
+    return columns
+
+
+def _validate_scope_columns(
+    scope: Scope,
+    scope_sources: dict[int, dict[str, list[str]]],
+) -> None:
+    projection_aliases = {
+        projection.alias.casefold()
+        for projection in getattr(scope.expression, "expressions", [])
+        if projection.alias
+    }
+    projection_aliases.update(
+        name.casefold()
+        for name in getattr(scope.expression, "named_selects", [])
+        if name and name != "*"
+    )
+
+    def matching_sources(name: str, current: Scope) -> list[str]:
+        current_sources = scope_sources.get(id(current), {})
+        return [
+            alias
+            for alias, columns in current_sources.items()
+            if name in columns
+        ]
+
+    def resolve(column: exp.Column) -> None:
+        if column.is_star:
+            return
+        name = column.name.casefold()
+        qualifier = column.table.casefold()
+        current: Scope | None = scope
+        if qualifier:
+            while current is not None:
+                current_sources = scope_sources.get(id(current), {})
+                if qualifier in current_sources:
+                    if name not in current_sources[qualifier]:
+                        raise ColumnResolutionError(
+                            f"Column '{column.name}' was not found in "
+                            f"'{column.table}'."
+                        )
+                    return
+                current = current.parent
+            raise ColumnResolutionError(
+                f"Column qualifier '{column.table}' was not found."
+            )
+
+        while current is not None:
+            matches = matching_sources(name, current)
+            if len(matches) == 1:
+                return
+            if len(matches) > 1:
+                raise ColumnResolutionError(
+                    f"Column '{column.name}' is ambiguous; qualify it with an alias."
+                )
+            if current is scope and (
+                name in projection_aliases and _is_group_or_order_reference(column)
+            ):
+                return
+            current = current.parent
+        raise ColumnResolutionError(f"Column '{column.name}' was not found.")
+
+    for column in _columns_in_scope(scope):
+        resolve(column)
+
+
+def _extract_simple_join_references(
+    scopes: list[Scope],
+    source_tables: dict[int, dict[str, str]],
+    schema_lookup: dict[str, dict[str, str]],
+) -> list[JoinReference]:
+    references: list[JoinReference] = []
+    join_index = 0
+    for scope in scopes:
+        query = scope.expression
+        if not isinstance(query, exp.Select):
+            continue
+        aliases = source_tables.get(id(scope), {})
+        for join in query.args.get("joins") or []:
+            current_index = join_index
+            join_index += 1
+            condition = join.args.get("on")
+            if condition is None:
+                continue
+            try:
+                equalities = _flatten_join_equalities(condition)
+                join_type = _join_type(join)
+            except SQLValidationError:
+                continue
+
+            pending: list[JoinReference] = []
+            valid = True
+            joined_alias = join.this.alias_or_name.casefold()
+            for equality in equalities:
+                left = _strip_parentheses(equality.this)
+                right = _strip_parentheses(equality.expression)
+                if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
+                    valid = False
+                    break
+                left_alias = left.table.casefold()
+                right_alias = right.table.casefold()
+                if (
+                    not left_alias
+                    or not right_alias
+                    or left_alias == right_alias
+                    or left_alias not in aliases
+                    or right_alias not in aliases
+                    or joined_alias not in {left_alias, right_alias}
+                ):
+                    valid = False
+                    break
+                if left_alias == joined_alias:
+                    left_alias, right_alias = right_alias, left_alias
+                    left, right = right, left
+                left_table = aliases[left_alias]
+                right_table = aliases[right_alias]
+                left_type = schema_lookup[left_table].get(left.name.casefold())
+                right_type = schema_lookup[right_table].get(right.name.casefold())
+                if left_type is None or right_type is None:
+                    valid = False
+                    break
+                if _column_type_family(left_type) != _column_type_family(right_type):
+                    raise JoinAmbiguityError(
+                        f"Join key types differ for {left_table}.{left.name} and "
+                        f"{right_table}.{right.name}; confirm the intended key or "
+                        "normalize the column types first."
+                    )
+                pending.append(
+                    JoinReference(
+                        left_table=left_table,
+                        left_column=left.name,
+                        right_table=right_table,
+                        right_column=right.name,
+                        join_type=join_type,
+                        join_index=current_index,
+                    )
+                )
+            if valid:
+                references.extend(pending)
+    return references
+
+
 def _is_group_or_order_reference(column: exp.Column) -> bool:
     parent = column.parent
-    while parent is not None and not isinstance(parent, exp.Select):
-        if isinstance(parent, (exp.Group, exp.Order)):
+    query_types = (exp.Select, exp.Union, exp.Intersect, exp.Except)
+    while parent is not None and not isinstance(parent, query_types):
+        if isinstance(parent, (exp.Group, exp.Order, exp.Qualify)):
             return True
         parent = parent.parent
     return False
@@ -273,238 +592,154 @@ def _join_type(join: exp.Join) -> str:
 
 
 def _validated_select(
-    expression: exp.Select,
+    expression: exp.Expression,
     sql: str,
     schemas: dict[str, list[dict[str, str]]],
     max_select_limit: int | None,
+    physical_table_names: set[str] | None,
 ) -> ValidatedSQL:
-    if expression.args.get("into"):
-        raise SQLValidationError("SELECT INTO is not allowed.")
-    if len(list(expression.find_all(exp.Select))) != 1 or expression.find(exp.CTE):
-        raise SQLValidationError("Nested queries and CTEs are not supported.")
-
     schema_lookup = _schema_lookup(schemas)
-    table_nodes = list(expression.find_all(exp.Table))
-    if not table_nodes:
-        raise SQLValidationError("The query must read an uploaded dataset table.")
-    if len(table_nodes) > 8:
-        raise SQLValidationError("A query may reference at most eight table instances.")
+    try:
+        scopes = list(traverse_scope(expression))
+    except SqlglotError as error:
+        raise UnsupportedFeatureError(
+            "This DuckDB query could not be analyzed safely."
+        ) from error
+    if not scopes and not isinstance(expression, exp.Values):
+        raise UnsupportedFeatureError(
+            "This DuckDB query could not be analyzed safely."
+        )
 
-    if expression.args.get("fetch"):
-        raise SQLValidationError("Use an integer LIMIT instead of FETCH.")
-
-    aliases: dict[str, str] = {}
-    for table in table_nodes:
-        if table.db or table.catalog:
-            raise SQLValidationError(
-                "Qualified tables and external database references are not allowed."
-            )
-        if not isinstance(table.this, exp.Identifier):
-            raise SQLValidationError("Table functions are not allowed.")
-        name = table.name.casefold()
-        if name not in schema_lookup:
-            raise SQLValidationError(
-                f"Table '{table.name}' is not available in this workspace."
-            )
-        alias = table.alias_or_name.casefold()
-        if alias in aliases:
-            raise SQLValidationError(f"Table alias '{alias}' is used more than once.")
-        aliases[alias] = name
-
-    select_aliases = {
-        projection.alias.casefold()
-        for projection in expression.expressions
-        if projection.alias
+    scope_sources: dict[int, dict[str, list[str]]] = {}
+    scope_outputs: dict[int, list[str]] = {}
+    source_tables: dict[int, dict[str, str]] = {}
+    cte_names = {
+        cte.alias_or_name.casefold() for cte in expression.find_all(exp.CTE)
     }
-    from_clause = expression.args.get("from_")
-    if from_clause is None or not isinstance(from_clause.this, exp.Table):
-        raise SQLValidationError("Queries must start from an uploaded dataset table.")
-    if from_clause.expressions:
-        raise SQLValidationError("Comma-separated table references are not allowed.")
-    base_alias = from_clause.this.alias_or_name.casefold()
-    joined_aliases = {base_alias}
-
-    for column in expression.find_all(exp.Column):
-        if column.is_star:
-            continue
-        name = column.name.casefold()
-        qualifier = column.table.casefold()
+    allowed_table_names = set(schema_lookup)
+    if physical_table_names is not None:
+        shadowed_tables = cte_names.intersection(
+            physical_table_names - allowed_table_names
+        )
+        if shadowed_tables:
+            table_name = sorted(shadowed_tables)[0]
+            raise UnauthorizedAccessError(
+                f"CTE name '{table_name}' conflicts with an unauthorized physical table."
+            )
+    reserved_names = {
+        "information_schema",
+        "pg_catalog",
+        "sqlite_master",
+        "sqlite_schema",
+        "main",
+        "temp",
+    }
+    for cte_name in cte_names:
         if (
-            not qualifier
-            and name in select_aliases
-            and _is_group_or_order_reference(column)
+            cte_name in reserved_names
+            or cte_name.startswith(RESERVED_TABLE_PREFIXES)
         ):
-            continue
-        if qualifier:
-            table_name = aliases.get(qualifier)
-            if table_name is None:
-                raise SQLValidationError(
-                    f"Column qualifier '{column.table}' is not an available table alias."
-                )
-            if name not in schema_lookup[table_name]:
-                raise SQLValidationError(
-                    f"Column '{column.name}' does not exist in table '{table_name}'."
-                )
-        else:
-            matching_aliases = [
-                alias
-                for alias, table_name in aliases.items()
-                if name in schema_lookup[table_name]
-            ]
-            if not matching_aliases:
-                raise SQLValidationError(f"Column '{column.name}' is not available.")
-            if len(matching_aliases) > 1:
-                raise SQLValidationError(
-                    f"Column '{column.name}' is ambiguous; qualify it with a table alias."
-                )
-
-    joins = list(expression.args.get("joins") or [])
-    relationships: list[JoinReference] = []
-    for join_index, join in enumerate(joins):
-        if join.args.get("using") or join.args.get("pivots"):
-            raise SQLValidationError("Use an explicit ON condition for each join.")
-        join_alias = join.this.alias_or_name.casefold()
-        if join_alias not in aliases or join_alias in joined_aliases:
-            raise SQLValidationError("Join table aliases must be unique and authorized.")
-        condition = join.args.get("on")
-        if condition is None:
-            raise SQLValidationError("Cross joins are not allowed.")
-
-        equalities = _flatten_join_equalities(condition)
-        pair_aliases: set[str] = set()
-        alias_orientations: set[tuple[str, str]] = set()
-        join_references: list[JoinReference] = []
-        for equality in equalities:
-            left = _strip_parentheses(equality.this)
-            right = _strip_parentheses(equality.expression)
-            if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
-                raise SQLValidationError(
-                    "Join conditions must compare qualified dataset columns."
-                )
-            left_alias = left.table.casefold()
-            right_alias = right.table.casefold()
-            if not left_alias or not right_alias or left_alias == right_alias:
-                raise SQLValidationError(
-                    "Join conditions must connect two different table aliases."
-                )
-            if join_alias not in {left_alias, right_alias}:
-                raise SQLValidationError(
-                    "Each join condition must connect the newly joined table."
-                )
-            if left_alias == join_alias:
-                left_alias, right_alias = right_alias, left_alias
-                left, right = right, left
-            other_alias = left_alias
-            if other_alias not in joined_aliases:
-                raise SQLValidationError(
-                    "Each join must connect to a table already in the query."
-                )
-            pair_aliases.add(other_alias)
-            alias_orientations.add((left_alias, right_alias))
-
-            left_table = aliases[left_alias]
-            right_table = aliases[right_alias]
-            left_column = left.name
-            right_column = right.name
-            left_type = schema_lookup[left_table][left_column.casefold()]
-            right_type = schema_lookup[right_table][right_column.casefold()]
-            if _column_type_family(left_type) != _column_type_family(right_type):
-                raise JoinAmbiguityError(
-                    f"Join key types differ for {left_table}.{left_column} and "
-                    f"{right_table}.{right_column}; confirm the intended key or "
-                    "normalize the column types first."
-                )
-            join_references.append(
-                JoinReference(
-                    left_table=left_table,
-                    left_column=left_column,
-                    right_table=right_table,
-                    right_column=right_column,
-                    join_type=_join_type(join),
-                    join_index=join_index,
-                )
-            )
-        if len(pair_aliases) != 1 or len(alias_orientations) != 1:
-            raise SQLValidationError(
-                "Each join must use one table relationship at a time."
-            )
-        relationships.extend(join_references)
-        joined_aliases.add(join_alias)
-
-    if len(table_nodes) > 1 and not joins:
-        raise SQLValidationError("Multiple tables must be connected by explicit joins.")
-
-    if joins:
-        projection_names = [
-            projection.alias_or_name.casefold()
-            for projection in expression.expressions
-            if not (
-                isinstance(projection, exp.Star)
-                or isinstance(projection, exp.Column) and projection.is_star
-            )
-        ]
-        if len(projection_names) != len(expression.expressions):
-            raise SQLValidationError(
-                "When joining tables, select explicit columns instead of '*'."
-            )
-        if len(projection_names) != len(set(projection_names)):
-            raise SQLValidationError(
-                "Give duplicate output columns unique aliases in the SELECT list."
+            raise UnauthorizedAccessError(
+                f"CTE name '{cte_name}' conflicts with a reserved system table."
             )
 
-    where = expression.args.get("where")
-    _apply_case_insensitive_text_filters(
-        where.this if where is not None else None,
-        aliases,
-        schema_lookup,
+    for scope in scopes:
+        columns_by_alias: dict[str, list[str]] = {}
+        star_columns_by_alias: dict[str, list[str]] = {}
+        tables_by_alias: dict[str, str] = {}
+        try:
+            selected_sources = list(scope.selected_sources.items())
+        except SqlglotError as error:
+            raise UnsupportedFeatureError(
+                "This DuckDB query source could not be analyzed safely."
+            ) from error
+        for alias, (node, source) in selected_sources:
+            alias_key = alias.casefold()
+            if isinstance(source, Scope):
+                if source.scope_type == ScopeType.UDTF:
+                    if not isinstance(source.expression, exp.Unnest):
+                        raise UnauthorizedAccessError(
+                            "Table functions are not allowed as query sources."
+                        )
+                    source_columns = _source_alias_columns(source.expression)
+                    star_columns = source_columns
+                else:
+                    source_columns = scope_outputs.get(id(source), [])
+                    star_columns = _pivoted_columns(source_columns, node)
+                    if node.args.get("pivots"):
+                        source_columns = list(
+                            dict.fromkeys(source_columns + star_columns)
+                        )
+            elif isinstance(source, exp.Table):
+                table = source
+                if (
+                    table.db
+                    or table.catalog
+                    or not isinstance(table.this, exp.Identifier)
+                    or _is_path_or_system_table(table)
+                ):
+                    raise UnauthorizedAccessError(
+                        f"Table source '{table.sql(dialect='duckdb')}' is not allowed."
+                    )
+                table_name = table.name.casefold()
+                if table_name not in schema_lookup:
+                    raise UnauthorizedAccessError(
+                        f"Table '{table.name}' is not available in this workspace."
+                    )
+                tables_by_alias[alias_key] = table_name
+                source_columns = list(schema_lookup[table_name])
+                star_columns = _pivoted_columns(source_columns, node)
+                if node.args.get("pivots"):
+                    source_columns = list(
+                        dict.fromkeys(source_columns + star_columns)
+                    )
+            else:
+                raise UnsupportedFeatureError(
+                    "This DuckDB query source could not be analyzed safely."
+                )
+            columns_by_alias[alias_key] = source_columns
+            star_columns_by_alias[alias_key] = star_columns
+
+        scope_sources[id(scope)] = columns_by_alias
+        source_tables[id(scope)] = tables_by_alias
+        scope_outputs[id(scope)] = _scope_output_columns(
+            scope, columns_by_alias, star_columns_by_alias
+        )
+        if scope.scope_type == ScopeType.CTE:
+            cte = scope.expression.parent
+            if isinstance(cte, exp.CTE):
+                cte_columns = _source_alias_columns(cte)
+                if cte_columns:
+                    scope_outputs[id(scope)] = cte_columns
+
+    for scope in scopes:
+        _validate_scope_columns(scope, scope_sources)
+
+    relationships = _extract_simple_join_references(
+        scopes, source_tables, schema_lookup
     )
+    if isinstance(expression, exp.Select):
+        root_scope = next(
+            (scope for scope in scopes if scope.expression is expression), None
+        )
+        aliases = source_tables.get(id(root_scope), {}) if root_scope else {}
+        where = expression.args.get("where")
+        if aliases:
+            _apply_case_insensitive_text_filters(
+                where.this if where is not None else None, aliases, schema_lookup
+            )
 
     materialization_sql = ""
-    if relationships:
+    if relationships and isinstance(expression, exp.Select):
         materialization_expression = expression.copy()
         materialization_expression.set("limit", None)
         materialization_sql = materialization_expression.sql(dialect="duckdb")
-
-    execution_sql = ""
-    limit_clause = expression.args.get("limit")
-    if limit_clause is None:
-        has_aggregate = any(
-            isinstance(function, exp.AggFunc)
-            for projection in expression.expressions
-            for function in projection.find_all(exp.AggFunc)
-        )
-        if not has_aggregate:
-            expression.set(
-                "limit", exp.Limit(expression=exp.Literal.number(1000))
-            )
-    else:
-        limit_value = limit_clause.expression
-        if (
-            not isinstance(limit_value, exp.Literal)
-            or limit_value.is_string
-            or not limit_value.this.isdigit()
-        ):
-            raise SQLValidationError("LIMIT must be a non-negative integer literal.")
-        requested_limit = int(limit_value.this)
-        if max_select_limit is not None and requested_limit > max_select_limit:
-            expression.set(
-                "limit",
-                exp.Limit(
-                    expression=exp.Literal.number(max_select_limit + 1)
-                ),
-            )
-            execution_sql = expression.sql(dialect="duckdb")
-            expression.set(
-                "limit",
-                exp.Limit(expression=exp.Literal.number(max_select_limit)),
-            )
 
     return ValidatedSQL(
         sql=expression.sql(dialect="duckdb"),
         operation_type="select",
         target_table="",
         relationships=relationships,
-        execution_sql=execution_sql,
         materialization_sql=materialization_sql,
     )
 
@@ -831,25 +1066,98 @@ def validate_query_sql(
     schemas: dict[str, list[dict[str, str]]],
     max_select_limit: int | None = None,
     allow_unconditional_delete: bool = False,
+    physical_table_names: set[str] | None = None,
 ) -> ValidatedSQL:
     try:
         expressions = parse(sql, read="duckdb")
     except ParseError as error:
-        raise SQLValidationError("Generated SQL could not be parsed.") from error
+        try:
+            with duckdb.connect(":memory:") as connection:
+                connection.execute("SET enable_external_access = false")
+                connection.execute("SET lock_configuration = true")
+                parser_result = connection.execute(
+                    "SELECT json_serialize_sql(?)", [sql]
+                ).fetchone()
+            payload = json.loads(parser_result[0]) if parser_result else {}
+            if payload.get("error"):
+                raise SqlParseError(
+                    "SQL is invalid or could not be parsed."
+                ) from error
+        except SqlParseError:
+            raise
+        except (duckdb.Error, TypeError, ValueError, json.JSONDecodeError) as parser_error:
+            raise UnsupportedFeatureError(
+                "DuckDB's parser could not verify this SQL for safe analysis."
+            ) from parser_error
+        raise UnsupportedFeatureError(
+            "DuckDB accepts this SQL, but QueryPilot cannot safely analyze it yet."
+        ) from error
 
     if len(expressions) != 1 or expressions[0] is None:
-        raise SQLValidationError("Only one SQL statement is allowed.")
+        raise SqlParseError("Only one SQL statement is allowed.")
     expression = expressions[0]
-    if any(
-        function.name.casefold() in BLOCKED_FUNCTIONS
-        for function in expression.find_all(exp.Func)
-    ):
-        raise SQLValidationError(
-            "File, network, and system-access functions are not allowed."
-        )
-    if isinstance(expression, exp.Select):
+    for function in expression.find_all(exp.Func):
+        function_name = function.name.casefold()
+        if (
+            function_name in BLOCKED_FUNCTIONS
+            or function_name.startswith(
+                ("duckdb_", "pragma_", "read_", "write_", "http_")
+            )
+        ):
+            raise UnauthorizedAccessError(
+                f"Function '{function_name}' is not allowed."
+            )
+    if isinstance(expression, exp.Select) and expression.args.get("into"):
+        raise UnauthorizedAccessError("SELECT INTO is not allowed.")
+
+    read_query_types = (
+        exp.Select,
+        exp.Union,
+        exp.Intersect,
+        exp.Except,
+        exp.Values,
+    )
+    if isinstance(expression, read_query_types):
         return _validated_select(
-            expression, sql, schemas, max_select_limit
+            expression, sql, schemas, max_select_limit, physical_table_names
+        )
+    if type(expression).__name__.casefold() in {
+        "attach",
+        "detach",
+        "copy",
+        "export",
+        "import",
+        "install",
+        "load",
+        "pragma",
+        "set",
+        "call",
+        "alter",
+        "command",
+    }:
+        raise UnauthorizedAccessError(
+            f"{type(expression).__name__.upper()} statements are not allowed."
+        )
+    if not isinstance(
+        expression,
+        (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop),
+    ):
+        try:
+            with duckdb.connect(":memory:") as connection:
+                connection.execute("SET enable_external_access = false")
+                connection.execute("SET lock_configuration = true")
+                parser_result = connection.execute(
+                    "SELECT json_serialize_sql(?)", [sql]
+                ).fetchone()
+            payload = json.loads(parser_result[0]) if parser_result else {}
+        except (duckdb.Error, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise UnsupportedFeatureError(
+                "DuckDB's parser could not verify this SQL for safe analysis."
+            ) from error
+        if payload.get("error"):
+            raise SqlParseError("SQL is invalid or could not be parsed.")
+        raise UnsupportedFeatureError(
+            "DuckDB accepts this statement, but QueryPilot cannot safely analyze it."
         )
     return _validated_mutation(
         expression,
@@ -862,10 +1170,37 @@ def validate_select_sql(
     sql: str,
     schemas: dict[str, list[dict[str, str]]],
     max_select_limit: int | None = None,
+    physical_table_names: set[str] | None = None,
 ) -> ValidatedSQL:
-    validated = validate_query_sql(sql, schemas, max_select_limit)
-    if validated.operation_type != "select":
-        raise SQLValidationError("Only read-only SELECT queries are allowed.")
+    try:
+        expressions = parse(sql, read="duckdb")
+    except ParseError:
+        return validate_query_sql(
+            sql,
+            schemas,
+            max_select_limit,
+            physical_table_names=physical_table_names,
+        )
+    if len(expressions) != 1:
+        return validate_query_sql(
+            sql,
+            schemas,
+            max_select_limit,
+            physical_table_names=physical_table_names,
+        )
+    if not isinstance(
+        expressions[0],
+        (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Values),
+    ):
+        raise UnauthorizedAccessError(
+            "Only read-only SELECT-family queries are allowed."
+        )
+    validated = validate_query_sql(
+        sql,
+        schemas,
+        max_select_limit,
+        physical_table_names=physical_table_names,
+    )
     return validated
 
 

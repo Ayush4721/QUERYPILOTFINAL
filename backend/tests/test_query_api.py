@@ -135,7 +135,7 @@ def test_query_endpoint_generates_and_executes_select(client):
     assert result["status"] == "executed", result.get("error") or result.get("clarification_question")
     assert result["columns"] == ["id", "amount"]
     assert result["rows"] == [{"id": 1, "amount": 12.5}, {"id": 2, "amount": 20.0}]
-    assert "LIMIT 1000" in result["sql"]
+    assert "LIMIT" not in result["sql"].upper()
     assert result["large_mutation"] is False
     assert result["execution_time_ms"] >= 0
     assert stub.schemas[0]["table_name"] == "sales"
@@ -1907,20 +1907,14 @@ def test_query_endpoint_asks_when_join_evidence_is_weak(
     [
         (
             "DELETE FROM sales",
-            "DELETE without WHERE requires an explicit request",
+            "read-only",
         ),
         ("SELECT * FROM secret_table", "not available"),
         ("SELECT * FROM sales; DROP TABLE sales", "one SQL statement"),
-        ("SELECT * FROM read_csv('secret.csv')", "Table functions"),
+        ("SELECT * FROM read_csv('secret.csv')", "not allowed"),
         ("SELECT read_text('secret.txt') FROM sales", "not allowed"),
         ("SELECT getenv('GEMINI_API_KEY') FROM sales", "not allowed"),
         ("SELECT http_get('https://example.com') FROM sales", "not allowed"),
-        ("SELECT * FROM sales, orders", "Cross joins"),
-        ("SELECT * FROM sales JOIN orders", "Cross joins"),
-        (
-            "SELECT s.id, o.id FROM sales s JOIN orders o ON s.id = o.id",
-            "unique aliases",
-        ),
         (
             "SELECT id FROM sales s JOIN orders o ON s.id = o.id",
             "ambiguous",
@@ -1936,19 +1930,19 @@ def test_sql_validator_rejects_unsafe_or_unsupported_sql(sql, message):
         validate_select_sql(sql, schemas)
 
 
-def test_sql_validator_applies_default_and_configured_select_limits():
+def test_sql_validator_preserves_select_structure_for_fetch_time_limits():
     schemas = {"sales": [{"name": "id", "type": "BIGINT"}]}
 
     defaulted = validate_select_sql("SELECT id FROM sales", schemas)
-    assert "LIMIT 1000" in defaulted.sql
+    assert "LIMIT" not in defaulted.sql.upper()
 
     capped = validate_select_sql(
         "SELECT id FROM sales LIMIT 10000",
         schemas,
         max_select_limit=5,
     )
-    assert "LIMIT 5" in capped.sql
-    assert "LIMIT 6" in capped.execution_sql
+    assert capped.sql.endswith("LIMIT 10000")
+    assert capped.execution_sql == ""
 
     aggregate = validate_select_sql("SELECT COUNT(*) AS total FROM sales", schemas)
     assert "LIMIT" not in aggregate.sql.upper()

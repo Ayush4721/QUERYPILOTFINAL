@@ -76,7 +76,10 @@ class DatasetManager:
 
     @contextmanager
     def _connection(
-        self, workspace_id: UUID, read_only: bool = False
+        self,
+        workspace_id: UUID,
+        read_only: bool = False,
+        lock_external_access: bool = False,
     ) -> Iterator[duckdb.DuckDBPyConnection]:
         workspace_dir = self.database_root / workspace_id.hex
         workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +91,9 @@ class DatasetManager:
             try:
                 if not read_only:
                     self._ensure_catalog(connection)
+                if read_only or lock_external_access:
+                    connection.execute("SET enable_external_access = false")
+                    connection.execute("SET lock_configuration = true")
                 yield connection
             finally:
                 connection.close()
@@ -530,6 +536,17 @@ class DatasetManager:
                 """
             ).fetchall()
         return [self._record_from_row(row) for row in rows]
+
+    def physical_table_names(self, workspace_id: UUID) -> set[str]:
+        with self._connection(workspace_id, read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'main'
+                """
+            ).fetchall()
+        return {str(row[0]).casefold() for row in rows}
 
     def get_dataset(
         self, workspace_id: UUID, table_name: str
@@ -1053,7 +1070,9 @@ class DatasetManager:
         timeout_seconds: int,
     ) -> dict[str, Any]:
         deadline = monotonic() + timeout_seconds
-        with self._connection(workspace_id) as connection:
+        with self._connection(
+            workspace_id, lock_external_access=True
+        ) as connection:
             def execute(sql: str) -> duckdb.DuckDBPyConnection:
                 remaining = int(deadline - monotonic())
                 if remaining <= 0:
@@ -1192,7 +1211,9 @@ class DatasetManager:
         ).hexdigest()
         started_at = monotonic()
         deadline = monotonic() + timeout_seconds
-        with self._connection(workspace_id) as connection:
+        with self._connection(
+            workspace_id, lock_external_access=True
+        ) as connection:
             pending = connection.execute(
                 """
                 SELECT operation_type, table_name, sql, expected_result, expires_at
@@ -1551,7 +1572,9 @@ class DatasetManager:
         timeout_seconds: int,
     ) -> dict[str, Any]:
         deadline = monotonic() + timeout_seconds
-        with self._connection(workspace_id) as connection:
+        with self._connection(
+            workspace_id, lock_external_access=True
+        ) as connection:
             history = connection.execute(
                 """
                 SELECT operation_type, status, sql
@@ -1664,7 +1687,9 @@ class DatasetManager:
             confirmation_token.encode("utf-8")
         ).hexdigest()
         deadline = monotonic() + timeout_seconds
-        with self._connection(workspace_id) as connection:
+        with self._connection(
+            workspace_id, lock_external_access=True
+        ) as connection:
             pending = connection.execute(
                 """
                 SELECT table_name, sql, expected_result, expires_at

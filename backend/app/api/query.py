@@ -43,7 +43,7 @@ from app.services.sql_validator import (
     JoinAmbiguityError,
     SQLValidationError,
     validate_declared_relationships,
-    validate_query_sql,
+    validate_query_sql, 
 )
 
 logger = logging.getLogger(__name__)
@@ -250,6 +250,7 @@ async def generate_and_run_query(
     validation_started_at = time.perf_counter()
     query_deadline = time.monotonic() + settings.query_timeout_seconds
     try:
+        physical_table_names = manager.physical_table_names(workspace_id)
         validated = validate_query_sql(
             generated.sql,
             schema_map,
@@ -257,6 +258,7 @@ async def generate_and_run_query(
             allow_unconditional_delete=_explicit_delete_all_request(
                 request.question
             ),
+            physical_table_names=physical_table_names,
         )
         if validated.operation_type != generated.operation_type:
             raise SQLValidationError(
@@ -613,10 +615,12 @@ def confirm_fuzzy_match(
     settings = get_settings()
     deadline = time.monotonic() + settings.query_timeout_seconds
     try:
+        physical_table_names = manager.physical_table_names(workspace_id)
         original = validate_query_sql(
             history["sql"],
             schema_map,
             max_select_limit=settings.query_result_limit,
+            physical_table_names=physical_table_names,
         )
         if original.operation_type != "select":
             raise SQLValidationError("Only SELECT queries can use fuzzy matching.")
@@ -646,6 +650,7 @@ def confirm_fuzzy_match(
             corrected_sql,
             schema_map,
             max_select_limit=settings.query_result_limit,
+            physical_table_names=physical_table_names,
         )
         if corrected.operation_type != "select":
             raise SQLValidationError("Only SELECT queries can use fuzzy matching.")
@@ -776,9 +781,11 @@ def preview_query_materialization(
         str(schema["table_name"]): schema["columns"] for schema in schemas
     }
     try:
+        physical_table_names = manager.physical_table_names(workspace_id)
         validated = validate_query_sql(
             history["sql"],
             schema_map,
+            physical_table_names=physical_table_names,
         )
     except SQLValidationError as error:
         raise HTTPException(

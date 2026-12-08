@@ -420,7 +420,10 @@ export default function App() {
     setMaterializing(true);
     try {
       setMaterializationPreview(
-        await api.previewQueryMaterialization(queryResult.query_id),
+        await api.previewQueryMaterialization(
+          queryResult.query_id,
+          "joined_data",
+        ),
       );
     } catch (cause) {
       setError(
