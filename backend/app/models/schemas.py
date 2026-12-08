@@ -40,6 +40,15 @@ class DeleteDatasetResponse(BaseModel):
     deleted: bool
 
 
+class DeleteAllDatasetsResponse(BaseModel):
+    deleted_count: int
+
+
+class ClearQueryHistoryResponse(BaseModel):
+    deleted_queries: int
+    deleted_visualizations: int
+
+
 class DatasetDeletionPreview(BaseModel):
     confirmation_token: str
     dataset: DatasetModel

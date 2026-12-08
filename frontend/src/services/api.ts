@@ -167,7 +167,14 @@ export const api = {
     request<{ items: QueryHistoryEntry[]; total: number }>(
       `/api/history?limit=${limit}`,
     ),
+  deleteAllQueries: () =>
+    request<{ deleted_queries: number; deleted_visualizations: number }>(
+      "/api/history",
+      { method: "DELETE" },
+    ),
   datasets: () => request<Dataset[]>("/api/datasets"),
+  deleteAllDatasets: () =>
+    request<{ deleted_count: number }>("/api/datasets", { method: "DELETE" }),
   savedVisualizations: () =>
     request<SavedVisualization[]>("/api/visualizations"),
   saveVisualization: (visualization: {

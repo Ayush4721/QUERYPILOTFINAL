@@ -62,7 +62,13 @@ Dataset API endpoints:
 - `GET /api/datasets/{table_name}/preview?limit=50&offset=0` — preview rows
 - `POST /api/datasets/{table_name}/delete-preview` — preview dataset removal
 - `DELETE /api/datasets/{table_name}` — remove with a preview confirmation token
+- `DELETE /api/datasets` — remove all datasets from the current workspace
 - `GET /api/dashboard` — dataset and row totals
+
+The in-app **API Documentation** page contains the full endpoint reference,
+request formats, response summaries, and a workspace-scoped cURL example.
+FastAPI's interactive OpenAPI page is available at `/docs` in development and
+is disabled in production.
 
 ## Phase 3: natural-language queries
 
@@ -158,6 +164,7 @@ failure totals. Saved visualizations retain their source query result and chart
 configuration across restarts.
 
 - `GET /api/history?limit=50` — retrieve recent query history (maximum 100).
+- `DELETE /api/history` — delete query history and its saved visualizations.
 - `GET /api/visualizations` — list saved charts.
 - `POST /api/visualizations` — save a chart configuration for an executed
   SELECT result.

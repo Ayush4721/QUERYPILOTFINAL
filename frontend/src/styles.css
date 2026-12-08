@@ -230,7 +230,7 @@ html.theme-transition *::after {
 .theme-toggle svg { width: 18px; height: 18px; animation: icon-spin-in .45s cubic-bezier(.34, 1.56, .64, 1) both; }
 
 /* ---------- Pages (fade in on load) ---------- */
-.query-page, .dataset-page, .visualization-page, .history-page {
+.query-page, .dataset-page, .visualization-page, .history-page, .settings-page {
   padding: 24px 32px;
   animation: fade-up .5s cubic-bezier(.2, .7, .2, 1) both;
 }
@@ -465,6 +465,94 @@ html.theme-transition *::after {
 .confirmation-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .confirmation-dialog .table-scroll { max-height: 320px; }
 .query-result .confirmation-note { margin: 10px 0; }
+.settings-confirmation-dialog { width: min(480px, 100%); }
+
+/* ---------- Settings ---------- */
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 20px; }
+.settings-card {
+  display: grid; align-content: start; justify-items: start; gap: 12px;
+  border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+  background: var(--bg-elev); box-shadow: var(--shadow-card);
+}
+.settings-label { color: var(--accent-text); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.settings-card h3 { margin: 0; font-size: 16px; }
+.settings-card p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+.settings-count { color: var(--text-faint); font-size: 12px; }
+
+/* ---------- API documentation ---------- */
+.api-docs-page { padding: 24px 32px; animation: fade-up .5s ease both; }
+.api-docs-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; }
+.api-docs-hero h2 { margin: 5px 0; font-size: 22px; }
+.api-docs-hero p, .api-docs-group-heading p, .api-docs-example p { margin: 0; color: var(--text-muted); font-size: 13px; }
+.api-docs-kicker { color: var(--accent-text); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
+.api-docs-basics { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 20px; }
+.api-docs-info {
+  display: grid; align-content: start; gap: 8px; min-width: 0;
+  border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+  background: var(--bg-elev);
+}
+.api-docs-info h3, .api-docs-example h3 { margin: 0; font-size: 13px; }
+.api-docs-info code { overflow-wrap: anywhere; color: var(--accent-text); font-size: 11px; }
+.api-docs-info span { color: var(--text-faint); font-size: 11px; line-height: 1.5; }
+.api-docs-callout {
+  display: grid; gap: 5px; margin-top: 12px;
+  border: 1px solid var(--warn-border); border-radius: 10px; padding: 12px 14px;
+  color: var(--text-muted); background: var(--warn-panel); font-size: 12px; line-height: 1.5;
+}
+.api-docs-callout strong { color: var(--warn-text); }
+.api-docs-example {
+  display: grid; grid-template-columns: minmax(180px, .7fr) minmax(0, 1.3fr);
+  align-items: center; gap: 14px; margin-top: 12px;
+  border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+  background: var(--bg-elev);
+}
+.api-docs-example p { margin-top: 5px; font-size: 12px; }
+.api-docs-example pre, .api-endpoint-details pre {
+  overflow: auto; margin: 0; border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; color: var(--text-soft); background: var(--bg-input);
+  font: 11px/1.6 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.api-docs-models { display: grid; gap: 7px; margin-top: 22px; }
+.api-model { border: 1px solid var(--border); border-radius: 9px; padding: 11px 12px; background: var(--bg-elev); }
+.api-model summary { color: var(--text-soft); cursor: pointer; font-size: 12px; font-weight: 600; }
+.api-model pre { overflow: auto; margin: 10px 0 0; border: 1px solid var(--border); border-radius: 8px; padding: 10px; color: var(--text-soft); background: var(--bg-input); font: 11px/1.5 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+.api-model p { margin: 9px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.api-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 24px 0 12px; }
+.api-docs-toolbar h3 { display: inline; margin: 0 8px 0 0; font-size: 16px; }
+.api-docs-toolbar > div > span { color: var(--text-faint); font-size: 11px; }
+.api-docs-search input {
+  width: min(280px, 50vw); border: 1px solid var(--border-strong); border-radius: 8px;
+  outline: 0; padding: 8px 10px; color: var(--text); background: var(--bg-input);
+  font: inherit; font-size: 12px;
+}
+.api-docs-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.api-docs-groups { display: grid; gap: 20px; }
+.api-docs-group-heading { display: grid; gap: 4px; margin-bottom: 8px; }
+.api-docs-group-heading h3 { margin: 0; font-size: 16px; }
+.api-docs-group-heading p { font-size: 12px; }
+.api-endpoint { overflow: hidden; margin-top: 7px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elev); }
+.api-endpoint[open] { border-color: var(--border-strong); }
+.api-endpoint-summary {
+  display: grid; grid-template-columns: 66px minmax(220px, .9fr) minmax(150px, 1fr);
+  align-items: center; gap: 10px; padding: 12px; cursor: pointer; list-style: none;
+}
+.api-endpoint-summary::-webkit-details-marker { display: none; }
+.api-endpoint-summary::marker { content: ""; }
+.api-endpoint-summary:hover { background: var(--bg-subtle); }
+.api-endpoint-summary > code { color: var(--accent-text); font-size: 11px; overflow-wrap: anywhere; }
+.api-endpoint-summary > span:last-child { color: var(--text-soft); font-size: 12px; }
+.api-method { width: fit-content; border: 1px solid var(--border-strong); border-radius: 5px; padding: 3px 6px; font-size: 9px; font-weight: 700; text-align: center; }
+.api-method.get { color: var(--ok-text); background: var(--ok-bg); }
+.api-method.post { color: var(--accent-text); background: var(--accent-soft); }
+.api-method.delete { color: var(--err-text); background: var(--err-bg); }
+.api-endpoint-details { display: grid; gap: 12px; border-top: 1px solid var(--border); padding: 14px; }
+.api-endpoint-details > p { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.api-endpoint-details h4 { margin: 0 0 6px; color: var(--text-soft); font-size: 11px; }
+.api-docs-footer { display: grid; gap: 4px; margin-top: 20px; color: var(--text-faint); font-size: 11px; line-height: 1.6; }
+.api-docs-footer p { margin: 0; }
+.api-docs-footer code { color: var(--text-soft); }
+.api-docs-disabled { color: var(--text-faint); cursor: default; }
 
 /* ---------- Visualizations ---------- */
 .chart-controls { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0; }
@@ -594,6 +682,18 @@ tr:last-child td { border-bottom: 0; }
 .dataset-picker-option[aria-selected="true"] { background: var(--bg-active); }
 .dataset-picker-check { flex-shrink: 0; width: 16px; height: 16px; color: var(--accent-text); }
 
+/* ---------- Centered dataset preview dialog ---------- */
+.confirmation-backdrop:has(.preview-dialog) { cursor: pointer; }
+.preview-dialog { position: relative; width: min(1100px, 100%); cursor: default; }
+.preview-dialog .preview-panel {
+  margin-top: 0; padding: 0;
+  border: 0; border-radius: 0;
+  background: transparent; box-shadow: none;
+}
+.preview-dialog .preview-heading { padding-right: 48px; }
+.preview-dialog .table-scroll { max-height: 60vh; }
+.preview-dialog-close { position: absolute; top: 16px; right: 16px; z-index: 1; }
+
 /* ---------- Upload buttons ---------- */
 .upload-button.workspace-upload,
 .dataset-heading .upload-button {
@@ -653,7 +753,13 @@ tr:last-child td { border-bottom: 0; }
 }
 @media (max-width: 620px) {
   .topbar { padding: 0 18px; }
-  .dataset-page, .query-page, .visualization-page, .history-page { padding: 18px; }
+  .dataset-page, .query-page, .visualization-page, .history-page, .settings-page, .api-docs-page { padding: 18px; }
+  .api-docs-hero { align-items: flex-start; flex-direction: column; }
+  .api-docs-example { grid-template-columns: 1fr; }
+  .api-docs-toolbar { align-items: stretch; flex-direction: column; }
+  .api-docs-search input { width: 100%; }
+  .api-endpoint-summary { grid-template-columns: 55px minmax(0, 1fr); }
+  .api-endpoint-summary > span:last-child { grid-column: 2; }
   .workspace-controls { align-items: stretch; flex-direction: column; gap: 12px; }
   .workspace-upload { align-self: flex-start; }
   .dataset-heading { align-items: flex-start; flex-direction: column; }

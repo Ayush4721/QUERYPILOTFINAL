@@ -330,6 +330,33 @@ class DatasetManager:
             "total": total,
         }
 
+    def delete_all_query_history(self, workspace_id: UUID) -> dict[str, int]:
+        with self._connection(workspace_id) as connection:
+            deleted_queries = connection.execute(
+                'SELECT COUNT(*) FROM "_querypilot_query_history"'
+            ).fetchone()[0]
+            deleted_visualizations = connection.execute(
+                'SELECT COUNT(*) FROM "_querypilot_saved_visualizations"'
+            ).fetchone()[0]
+            connection.execute("BEGIN TRANSACTION")
+            try:
+                connection.execute('DELETE FROM "_querypilot_saved_visualizations"')
+                connection.execute('DELETE FROM "_querypilot_query_history"')
+                connection.execute(
+                    """
+                    DELETE FROM "_querypilot_pending_confirmations"
+                    WHERE action IN ('query', 'materialize')
+                    """
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        return {
+            "deleted_queries": deleted_queries,
+            "deleted_visualizations": deleted_visualizations,
+        }
+
     def query_for_materialization(
         self, workspace_id: UUID, query_id: str
     ) -> dict[str, str] | None:
@@ -536,6 +563,29 @@ class DatasetManager:
                 """
             ).fetchall()
         return [self._record_from_row(row) for row in rows]
+
+    def delete_all_datasets(self, workspace_id: UUID) -> int:
+        with self._connection(workspace_id) as connection:
+            table_names = [
+                row[0]
+                for row in connection.execute(
+                    f'SELECT table_name FROM "{CATALOG_TABLE}"'
+                ).fetchall()
+            ]
+            connection.execute("BEGIN TRANSACTION")
+            try:
+                for table_name in table_names:
+                    connection.execute(
+                        f"DROP TABLE IF EXISTS {self._quote_identifier(table_name)}"
+                    )
+                connection.execute(f'DELETE FROM "{CATALOG_TABLE}"')
+                connection.execute('DELETE FROM "_querypilot_pending_confirmations"')
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        self.invalidate_text_value_cache(workspace_id)
+        return len(table_names)
 
     def physical_table_names(self, workspace_id: UUID) -> set[str]:
         with self._connection(workspace_id, read_only=True) as connection:

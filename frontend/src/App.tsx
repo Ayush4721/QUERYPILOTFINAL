@@ -19,6 +19,7 @@ import {
   workspaceId,
 } from "./services/api";
 import ClarificationInput from "./components/ClarificationInput";
+import ApiDocumentation from "./components/ApiDocumentation";
 import FuzzySuggestionPicker from "./components/FuzzySuggestionPicker";
 import ThemeToggle from "./ThemeToggle";
 import DatasetPicker from "./DatasetPicker";
@@ -34,6 +35,8 @@ type Page =
   | "Query History"
   | "Settings"
   | "API Documentation";
+
+type BulkDeleteTarget = "queries" | "datasets";
 
 const ACTIVE_DATASET_KEY = `querypilot.activeDataset.${workspaceId}`;
 
@@ -84,6 +87,9 @@ export default function App() {
   const [queryHistory, setQueryHistory] = useState<QueryHistoryEntry[]>([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [bulkDeleteTarget, setBulkDeleteTarget] =
+    useState<BulkDeleteTarget | null>(null);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [savedVisualizations, setSavedVisualizations] = useState<
     SavedVisualization[]
   >([]);
@@ -190,7 +196,7 @@ export default function App() {
   }, [activeTable, loadWorkspacePreview, loadingDatasets]);
 
   useEffect(() => {
-    if (activePage === "Query History") {
+    if (activePage === "Query History" || activePage === "Settings") {
       setError("");
       setLoadingHistory(true);
       api.history()
@@ -476,7 +482,7 @@ export default function App() {
       }
       setPreview(await api.preview(dataset.table_name));
       setMessage(
-        `${dataset.source_name} is now an editable dataset. Its current rows can be downloaded below.`,
+        `${dataset.source_name} is now an editable dataset. Its current rows can be downloaded from its preview.`,
       );
       setActivePage("Datasets");
     } catch (cause) {
@@ -653,6 +659,51 @@ export default function App() {
     );
   }
 
+  async function handleConfirmBulkDelete() {
+    if (!bulkDeleteTarget || bulkDeleting) return;
+    setBulkDeleting(true);
+    setError("");
+    setMessage("");
+    try {
+      if (bulkDeleteTarget === "queries") {
+        const result = await api.deleteAllQueries();
+        setQueryHistory([]);
+        setHistoryTotal(0);
+        setSavedVisualizations([]);
+        setQueryResult(null);
+        setMaterializationPreview(null);
+        setMessage(
+          `Deleted ${result.deleted_queries} quer${result.deleted_queries === 1 ? "y" : "ies"} and ${result.deleted_visualizations} saved visualization${result.deleted_visualizations === 1 ? "" : "s"}.`,
+        );
+      } else {
+        const result = await api.deleteAllDatasets();
+        setDatasets([]);
+        setActiveTable("");
+        activeTableRef.current = "";
+        window.localStorage.removeItem(ACTIVE_DATASET_KEY);
+        setPreview(null);
+        setDeletionPreview(null);
+        setWorkspacePreview(null);
+        setWorkspacePreviewing("");
+        setWorkspacePreviewError("");
+        setQueryResult(null);
+        setMaterializationPreview(null);
+        setMessage(
+          `Deleted ${result.deleted_count} dataset${result.deleted_count === 1 ? "" : "s"}.`,
+        );
+      }
+      setBulkDeleteTarget(null);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : `Could not delete all ${bulkDeleteTarget}.`,
+      );
+    } finally {
+      setBulkDeleting(false);
+    }
+  }
+
   function showHistoryResult(entry: QueryHistoryEntry) {
     setQuestion(entry.question);
     setQueryResult({
@@ -682,8 +733,8 @@ export default function App() {
         <div className="brand">
           <div className="brand-mark">Q</div>
           <div>
-            <strong>QueryPilot</strong>
-            <span>AI</span>
+            <strong>QueryPilot AI</strong>
+            <span>Data Intelligence</span>
           </div>
         </div>
         <nav aria-label="Main navigation">
@@ -767,6 +818,7 @@ export default function App() {
             onDownload={handleDownload}
             downloadingTable={downloadingTable}
             onConfirmDelete={handleConfirmDelete}
+            onClosePreview={() => setPreview(null)}
             onCancelDelete={cancelDeletePreview}
           />
         ) : activePage === "Visualizations" ? (
@@ -788,14 +840,155 @@ export default function App() {
             onViewResult={showHistoryResult}
             onReask={reaskHistoryQuestion}
           />
+        ) : activePage === "Settings" ? (
+          <SettingsView
+            datasetCount={datasets.length}
+            queryCount={historyTotal}
+            loading={loadingDatasets || loadingHistory}
+            busy={
+              bulkDeleting ||
+              uploading ||
+              asking ||
+              confirmingMutation ||
+              materializing
+            }
+            message={message}
+            error={error}
+            onDeleteQueries={() => {
+              setError("");
+              setMessage("");
+              setBulkDeleteTarget("queries");
+            }}
+            onDeleteDatasets={() => {
+              setError("");
+              setMessage("");
+              setBulkDeleteTarget("datasets");
+            }}
+          />
+        ) : activePage === "API Documentation" ? (
+          <ApiDocumentation />
         ) : (
           <section className="placeholder-card">
             <h2>{activePage}</h2>
             <p>This feature will be implemented in a later phase.</p>
           </section>
         )}
+        {bulkDeleteTarget && (
+          <div className="confirmation-backdrop">
+            <section
+              className="confirmation-dialog settings-confirmation-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="bulk-delete-confirmation-title"
+            >
+              <h2 id="bulk-delete-confirmation-title">
+                {bulkDeleteTarget === "queries"
+                  ? "Delete all saved queries?"
+                  : "Delete all datasets?"}
+              </h2>
+              <p>
+                {bulkDeleteTarget === "queries"
+                  ? `This permanently deletes ${historyTotal} saved quer${historyTotal === 1 ? "y" : "ies"} and all saved visualizations linked to them.`
+                  : `This permanently deletes ${datasets.length} dataset${datasets.length === 1 ? "" : "s"} and all their rows from this workspace.`}{" "}
+                This cannot be undone.
+              </p>
+              {error && (
+                <div className="notice failure" role="alert">
+                  {error}
+                </div>
+              )}
+              <div className="confirmation-actions">
+                <button
+                  className="small-button"
+                  disabled={bulkDeleting}
+                  onClick={() => setBulkDeleteTarget(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="small-button danger"
+                  disabled={bulkDeleting}
+                  onClick={() => void handleConfirmBulkDelete()}
+                >
+                  {bulkDeleting ? "Deleting..." : "Delete permanently"}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
       </main>
     </div>
+  );
+}
+
+function SettingsView({
+  datasetCount,
+  queryCount,
+  loading,
+  busy,
+  message,
+  error,
+  onDeleteQueries,
+  onDeleteDatasets,
+}: {
+  datasetCount: number;
+  queryCount: number;
+  loading: boolean;
+  busy: boolean;
+  message: string;
+  error: string;
+  onDeleteQueries: () => void;
+  onDeleteDatasets: () => void;
+}) {
+  return (
+    <section className="settings-page">
+      <div className="dataset-heading">
+        <div>
+          <h2>Workspace settings</h2>
+          <p>Manage saved queries and datasets for this workspace.</p>
+        </div>
+      </div>
+      {error && <div className="notice failure" role="alert">{error}</div>}
+      {message && <div className="notice success" role="status">{message}</div>}
+      <div className="settings-grid">
+        <article className="settings-card">
+          <span className="settings-label">QUERY HISTORY</span>
+          <h3>Delete all queries</h3>
+          <p>
+            Permanently remove saved query history and its linked saved
+            visualizations. Your datasets will not be affected.
+          </p>
+          <span className="settings-count">
+            {loading ? "Loading..." : `${queryCount} saved quer${queryCount === 1 ? "y" : "ies"}`}
+          </span>
+          <button
+            className="small-button danger"
+            disabled={loading || busy}
+            onClick={onDeleteQueries}
+          >
+            Delete all queries
+          </button>
+        </article>
+        <article className="settings-card">
+          <span className="settings-label">DATASETS</span>
+          <h3>Delete all datasets</h3>
+          <p>
+            Permanently remove every dataset and its rows from this workspace.
+            Saved query history will remain.
+          </p>
+          <span className="settings-count">
+            {loading ? "Loading..." : `${datasetCount} dataset${datasetCount === 1 ? "" : "s"}`}
+          </span>
+          <button
+            className="small-button danger"
+            disabled={loading || busy}
+            onClick={onDeleteDatasets}
+          >
+            Delete all datasets
+          </button>
+        </article>
+      </div>
+    </section>
   );
 }
 
@@ -888,6 +1081,7 @@ interface DatasetManagerViewProps {
   downloadingTable: string;
   onConfirmDelete: () => void;
   onCancelDelete: () => void;
+  onClosePreview: () => void;
 }
 
 function DatasetManagerView({
@@ -908,7 +1102,18 @@ function DatasetManagerView({
   downloadingTable,
   onConfirmDelete,
   onCancelDelete,
+  onClosePreview,
 }: DatasetManagerViewProps) {
+  // Close the centered preview with the Escape key
+  useEffect(() => {
+    if (!preview) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") onClosePreview();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [preview, onClosePreview]);
+
   return (
     <section className="dataset-page">
       <div className="dataset-heading">
@@ -999,11 +1204,29 @@ function DatasetManagerView({
       )}
 
       {preview && (
-        <PreviewTable
-          preview={preview}
-          downloading={downloadingTable === preview.table_name}
-          onDownload={onDownload}
-        />
+        <div className="confirmation-backdrop" onClick={onClosePreview}>
+          <section
+            className="confirmation-dialog preview-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Dataset preview"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="icon-button preview-dialog-close"
+              aria-label="Close preview"
+              onClick={onClosePreview}
+            >
+              ✕
+            </button>
+            <PreviewTable
+              preview={preview}
+              downloading={downloadingTable === preview.table_name}
+              onDownload={onDownload}
+            />
+          </section>
+        </div>
       )}
       {deletionPreview && (
         <div className="confirmation-backdrop">
@@ -1359,6 +1582,15 @@ function QueryWorkspace({
           id="natural-language-query"
           value={question}
           onChange={(event) => onQuestionChange(event.target.value)}
+          onKeyDown={(event) => {
+            // Enter sends the question; Shift+Enter inserts a new line
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              if (question.trim() && !asking && !materializing) {
+                event.currentTarget.form?.requestSubmit();
+              }
+            }
+          }}
           placeholder="For example: Show the first 10 customers"
           maxLength={2000}
           rows={4}
@@ -1366,7 +1598,7 @@ function QueryWorkspace({
           disabled={asking || materializing}
         />
         <div className="query-form-footer">
-          <span>Joins are checked against table schemas and actual key values.</span>
+          <span>Press Enter to send, Shift+Enter for a new line. Joins are checked against table schemas and actual key values.</span>
           <button
             type="submit"
             className="upload-button"

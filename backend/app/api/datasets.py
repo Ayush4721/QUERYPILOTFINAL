@@ -8,6 +8,7 @@ from starlette.responses import FileResponse
 
 from app.models.schemas import (
     DatasetDeletionPreview,
+    DeleteAllDatasetsResponse,
     DatasetModel,
     DatasetPreviewResponse,
     DeleteDatasetResponse,
@@ -21,6 +22,16 @@ from app.services.dataset_manager import (
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
+
+
+@router.delete("", response_model=DeleteAllDatasetsResponse)
+def delete_all_datasets(
+    workspace_id: Annotated[UUID, Header(alias="X-Workspace-ID")],
+    manager: Annotated[DatasetManager, Depends(get_dataset_manager)],
+) -> DeleteAllDatasetsResponse:
+    return DeleteAllDatasetsResponse(
+        deleted_count=manager.delete_all_datasets(workspace_id)
+    )
 
 
 @router.get("", response_model=list[DatasetModel])

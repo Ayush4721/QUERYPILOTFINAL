@@ -194,7 +194,19 @@ class GeminiService:
                         json=payload,
                         timeout=remaining,
                     )
+                
                     if response.status_code != 503 or attempt == MAX_503_RETRIES:
+
+                        if response.status_code != 200:
+                            logger.error(
+                                "Gemini error status: %s",
+                                response.status_code
+                            )
+                            logger.error(
+                                "Gemini error body: %s",
+                                response.text
+                            )
+
                         response.raise_for_status()
                         break
                     delay = 2**attempt + random.uniform(0, 0.25)
