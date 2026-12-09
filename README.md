@@ -80,25 +80,25 @@ key.
 - `GET /api/schema` — inspect the available workspace schemas
 - `POST /api/query` — send `{"question":"..."}` to generate and run a query
 
-Generated SQL is parsed and checked against the actual workspace tables and
-column types. Detail-level `SELECT` queries receive a default `LIMIT 1000`;
-aggregate-only queries are not limited. Explicit limits above
-`QUERY_RESULT_LIMIT` are capped, and this affects query results only, not the
-underlying tables. Queries run through a read-only DuckDB connection. Join
-conditions must use qualified, compatible columns. The backend verifies that
-join-key values overlap and blocks joins where both sides have repeated keys,
-asking for clarification to reduce accidental row multiplication. Query
-execution has a configurable timeout and result row limit.
+Generated SQL is parsed by DuckDB. QueryPilot then checks statement type,
+workspace table references, and external-access capabilities; DuckDB resolves
+columns, types, and the rest of the SQL during execution. SELECT queries may use
+DuckDB-native syntax such as CTEs, windows, QUALIFY, PIVOT/UNPIVOT, UNNEST, and
+native join forms. Multiple statements, system or non-workspace tables, and
+file/URL access functions remain blocked. Queries run through a read-only
+workspace connection with external access disabled and locked. Results are
+limited to `QUERY_RESULT_LIMIT` rows without rewriting the SQL. Query execution
+also has configurable `QUERY_TIMEOUT_SECONDS`, `QUERY_MEMORY_LIMIT_MB`
+(default 1024), and `QUERY_THREADS` (default 2) limits. Simple equality joins
+may be profiled for overlap and row-multiplication risks before execution.
 
 ## Phase 4: multi-table joins
 
-The query generator can produce INNER, LEFT, RIGHT, and FULL OUTER joins,
-including chained joins and aggregations. The SQL validator checks each join
-condition against the uploaded schemas, requires explicit equality-based `ON`
-conditions, and rejects ambiguous or duplicate output columns. The backend
-checks actual key-value overlap and cardinality before running joins; likely
-many-to-many joins or unsupported relationships return a clarification instead
-of potentially multiplying rows.
+The query generator can produce DuckDB-supported join forms, including chained
+joins and aggregations. Join relationship metadata is used for optional
+overlap/cardinality checks on simple equality joins; it does not restrict
+DuckDB's SQL syntax. The query generator is instructed to alias projected
+columns when names would otherwise be duplicated.
 
 Run backend tests from the project root:
 

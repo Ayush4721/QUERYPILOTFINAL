@@ -316,6 +316,7 @@ html.theme-transition *::after {
   border: 1px solid var(--border); border-radius: 14px; padding: 18px;
   background: var(--bg-elev);
   animation: fade-up .45s ease both;
+  scroll-margin-top: 20px;
 }
 .query-status {
   display: inline-flex; border: 1px solid var(--border-strong); border-radius: 20px;
@@ -464,6 +465,21 @@ html.theme-transition *::after {
 .confirmation-dialog p, .confirmation-note { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .confirmation-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .confirmation-dialog .table-scroll { max-height: 320px; }
+.row-entry-dialog { width: min(620px, 100%); }
+.row-entry-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; overflow: auto; }
+.row-entry-fields label { display: grid; gap: 6px; color: var(--text-soft); font-size: 12px; }
+.row-entry-fields label span { display: flex; justify-content: space-between; gap: 8px; }
+.row-entry-fields i { color: var(--text-faint); font-size: 11px; font-style: normal; }
+.row-entry-fields input {
+  min-width: 0; border: 1px solid var(--border-strong); border-radius: 8px;
+  padding: 9px 10px; color: var(--text); background: var(--bg-input); font: inherit;
+}
+.row-entry-fields input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.row-actions { display: flex; align-items: center; gap: 6px; }
+.row-actions .small-button { padding: 6px 8px; }
+.row-action-error { color: var(--err-text); white-space: normal; }
+.row-delete-dialog { width: min(440px, 100%); }
+.row-actions-unavailable { margin: 0 0 10px; color: var(--text-faint); font-size: 12px; }
 .query-result .confirmation-note { margin: 10px 0; }
 .settings-confirmation-dialog { width: min(480px, 100%); }
 
@@ -613,6 +629,10 @@ th { position: sticky; top: 0; color: var(--text-muted); background: var(--bg-su
 td { color: var(--text-soft); transition: background-color .2s ease; }
 tbody tr { animation: row-in .4s ease both; }
 tbody tr:hover td { background: var(--bg-subtle); }
+.row-actions-column { position: sticky; right: 0; z-index: 2; border-left: 1px solid var(--border); }
+th.row-actions-column { z-index: 4; background: var(--bg-subtle); }
+td.row-actions-column { background: var(--bg-elev); }
+tbody tr:hover td.row-actions-column { background: var(--bg-subtle); }
 tbody tr:nth-child(1) { animation-delay: .03s; }
 tbody tr:nth-child(2) { animation-delay: .06s; }
 tbody tr:nth-child(3) { animation-delay: .09s; }

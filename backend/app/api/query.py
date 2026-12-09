@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import duckdb
 from fastapi import APIRouter, Depends, Header, HTTPException
+from sqlglot.errors import SqlglotError
 
 from app.core.config import get_settings
 from app.models.schemas import (
@@ -42,7 +43,6 @@ from app.services.schema_inspector import SchemaInspector
 from app.services.sql_validator import (
     JoinAmbiguityError,
     SQLValidationError,
-    validate_declared_relationships,
     validate_query_sql, 
 )
 
@@ -91,25 +91,6 @@ def _dataset_labels(schemas: list[dict[str, object]]) -> str:
         for schema in schemas
     ]
     return ", ".join(labels)
-
-
-def _ambiguous_column_datasets(
-    message: str, schemas: list[dict[str, object]]
-) -> tuple[str, list[dict[str, object]]]:
-    match = re.search(r"Column '([^']+)' is ambiguous", message)
-    if match is None:
-        return "", []
-    column_name = match.group(1).casefold()
-    candidates = []
-    for schema in schemas:
-        columns = schema.get("columns")
-        if isinstance(columns, list) and any(
-            isinstance(column, dict)
-            and str(column.get("name", "")).casefold() == column_name
-            for column in columns
-        ):
-            candidates.append(schema)
-    return match.group(1), candidates
 
 
 def _fuzzy_suggestions_for_targets(
@@ -254,7 +235,6 @@ async def generate_and_run_query(
         validated = validate_query_sql(
             generated.sql,
             schema_map,
-            max_select_limit=settings.query_result_limit,
             allow_unconditional_delete=_explicit_delete_all_request(
                 request.question
             ),
@@ -263,10 +243,6 @@ async def generate_and_run_query(
         if validated.operation_type != generated.operation_type:
             raise SQLValidationError(
                 "The declared operation type does not match the generated SQL."
-            )
-        if validated.operation_type == "select":
-            validate_declared_relationships(
-                validated.relationships, generated.relationships
             )
         _validate_join_profiles(
             manager, workspace_id, validated.relationships, query_deadline
@@ -281,22 +257,6 @@ async def generate_and_run_query(
             relationships=generated.relationships,
         )
     except SQLValidationError as error:
-        if generated.operation_type == "select":
-            column_name, candidates = _ambiguous_column_datasets(
-                str(error), schemas
-            )
-            if len(candidates) > 1:
-                return history_response(
-                    operation_type="clarification",
-                    status="needs_clarification",
-                    sql=generated.sql,
-                    explanation=generated.explanation,
-                    clarification_question=(
-                        f"Column '{column_name}' appears in multiple datasets: "
-                        f"{_dataset_labels(candidates)}. Which dataset should I use?"
-                    ),
-                    relationships=generated.relationships,
-                )
         return history_response(
             operation_type=generated.operation_type,
             status="rejected",
@@ -460,9 +420,24 @@ async def generate_and_run_query(
                     (time.perf_counter() - started_at) * 1000, 2
                 ),
             )
-        except (duckdb.Error, FileNotFoundError):
+        except duckdb.Error as error:
             logger.warning(
                 "Mutation preview failed against the workspace database",
+                exc_info=True,
+            )
+            return history_response(
+                operation_type=generated.operation_type,
+                status="error",
+                sql=validated.sql,
+                explanation=generated.explanation,
+                error=f"DuckDB could not preview the generated operation: {error}",
+                execution_time_ms=round(
+                    (time.perf_counter() - started_at) * 1000, 2
+                ),
+            )
+        except FileNotFoundError:
+            logger.warning(
+                "Mutation preview workspace database is unavailable",
                 exc_info=True,
             )
             return history_response(
@@ -513,7 +488,7 @@ async def generate_and_run_query(
     try:
         results = manager.execute_select(
             workspace_id,
-            validated.execution_sql or validated.sql,
+            validated.sql,
             settings.query_result_limit,
             remaining,
         )
@@ -526,8 +501,18 @@ async def generate_and_run_query(
             error=f"Query exceeded the {settings.query_timeout_seconds}-second time limit.",
             execution_time_ms=round((time.perf_counter() - started_at) * 1000, 2),
         )
-    except (duckdb.Error, FileNotFoundError):
+    except duckdb.Error as error:
         logger.warning("Read query failed against the workspace database", exc_info=True)
+        return history_response(
+            operation_type="select",
+            status="error",
+            sql=validated.sql,
+            explanation=generated.explanation,
+            error=f"DuckDB could not execute the generated query: {error}",
+            execution_time_ms=round((time.perf_counter() - started_at) * 1000, 2),
+        )
+    except FileNotFoundError:
+        logger.warning("Read query workspace database is unavailable", exc_info=True)
         return history_response(
             operation_type="select",
             status="error",
@@ -549,6 +534,11 @@ async def generate_and_run_query(
                     settings.fuzzy_candidate_limit,
                     query_deadline,
                 )
+        except SqlglotError:
+            logger.debug(
+                "Skipping fuzzy matching for SQL outside SQLGlot's analysis support",
+                exc_info=True,
+            )
         except QueryTimeoutError:
             return history_response(
                 operation_type="select",
@@ -619,7 +609,6 @@ def confirm_fuzzy_match(
         original = validate_query_sql(
             history["sql"],
             schema_map,
-            max_select_limit=settings.query_result_limit,
             physical_table_names=physical_table_names,
         )
         if original.operation_type != "select":
@@ -649,7 +638,6 @@ def confirm_fuzzy_match(
         corrected = validate_query_sql(
             corrected_sql,
             schema_map,
-            max_select_limit=settings.query_result_limit,
             physical_table_names=physical_table_names,
         )
         if corrected.operation_type != "select":
@@ -662,7 +650,7 @@ def confirm_fuzzy_match(
             raise QueryTimeoutError
         results = manager.execute_select(
             workspace_id,
-            corrected.execution_sql or corrected.sql,
+            corrected.sql,
             settings.query_result_limit,
             remaining,
         )

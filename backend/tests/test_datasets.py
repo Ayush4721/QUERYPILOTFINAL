@@ -173,6 +173,132 @@ def test_preview_pagination_and_delete(client):
     ).status_code == 404
 
 
+def test_add_row_uses_dataset_columns_and_updates_preview(client):
+    uploaded = client.post(
+        "/api/upload",
+        headers=workspace_headers(),
+        files=[
+            ("files", ("events.csv", b"id,label\n1,first\n", "text/csv"))
+        ],
+    )
+    assert uploaded.status_code == 201
+
+    inserted = client.post(
+        "/api/datasets/events/rows",
+        headers=workspace_headers(),
+        json={"values": {"id": 2, "label": "second"}},
+    )
+
+    assert inserted.status_code == 201
+    assert inserted.json()["row_count"] == 2
+    preview = client.get(
+        "/api/datasets/events/preview?limit=10",
+        headers=workspace_headers(),
+    )
+    assert preview.status_code == 200
+    assert preview.json()["rows"] == [
+        {"id": 1, "label": "first"},
+        {"id": 2, "label": "second"},
+    ]
+
+    missing_column = client.post(
+        "/api/datasets/events/rows",
+        headers=workspace_headers(),
+        json={"values": {"id": 3}},
+    )
+    assert missing_column.status_code == 422
+    assert client.get(
+        "/api/datasets/events/preview?limit=10",
+        headers=workspace_headers(),
+    ).json()["row_count"] == 2
+
+    invalid_type = client.post(
+        "/api/datasets/events/rows",
+        headers=workspace_headers(),
+        json={"values": {"id": "not-an-integer", "label": "invalid"}},
+    )
+    assert invalid_type.status_code == 422
+    assert client.get(
+        "/api/datasets/events/preview?limit=10",
+        headers=workspace_headers(),
+    ).json()["row_count"] == 2
+
+
+def test_update_and_delete_target_one_duplicate_row(client):
+    uploaded = client.post(
+        "/api/upload",
+        headers=workspace_headers(),
+        files=[
+            (
+                "files",
+                ("events.csv", b"id,label\n1,same\n1,same\n", "text/csv"),
+            )
+        ],
+    )
+    assert uploaded.status_code == 201
+
+    preview = client.get(
+        "/api/datasets/events/preview?limit=10",
+        headers=workspace_headers(),
+    )
+    row_ids = preview.json()["row_ids"]
+    assert len(row_ids) == 2
+    assert len(set(row_ids)) == 2
+
+    updated = client.patch(
+        f"/api/datasets/events/rows/{row_ids[0]}",
+        headers=workspace_headers(),
+        json={"values": {"id": 1, "label": "changed"}},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["row_count"] == 2
+
+    invalid_update = client.patch(
+        f"/api/datasets/events/rows/{row_ids[0]}",
+        headers=workspace_headers(),
+        json={"values": {"id": "not-an-integer", "label": "invalid"}},
+    )
+    assert invalid_update.status_code == 422
+
+    deleted = client.delete(
+        f"/api/datasets/events/rows/{row_ids[1]}",
+        headers=workspace_headers(),
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["row_count"] == 1
+
+    final_preview = client.get(
+        "/api/datasets/events/preview?limit=10",
+        headers=workspace_headers(),
+    )
+    assert final_preview.json()["rows"] == [{"id": 1, "label": "changed"}]
+
+
+def test_row_actions_are_unavailable_when_dataset_has_a_rowid_column(client):
+    uploaded = client.post(
+        "/api/upload",
+        headers=workspace_headers(),
+        files=[
+            ("files", ("events.csv", b"rowid,label\n9,first\n", "text/csv"))
+        ],
+    )
+    assert uploaded.status_code == 201
+
+    preview = client.get(
+        "/api/datasets/events/preview",
+        headers=workspace_headers(),
+    )
+    assert preview.status_code == 200
+    assert preview.json()["row_ids"] is None
+
+    update = client.patch(
+        "/api/datasets/events/rows/0",
+        headers=workspace_headers(),
+        json={"values": {"rowid": 9, "label": "updated"}},
+    )
+    assert update.status_code == 422
+
+
 def test_dataset_removal_rejects_changed_preview(client):
     upload = client.post(
         "/api/upload",

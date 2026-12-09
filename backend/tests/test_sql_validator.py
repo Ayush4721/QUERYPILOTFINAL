@@ -4,12 +4,12 @@ from sqlglot.errors import ParseError
 from uuid import uuid4
 
 from app.services import sql_validator
+from app.core.config import Settings
+from app.services import dataset_manager as dataset_manager_module
 from app.services.dataset_manager import DatasetManager
 from app.services.sql_validator import (
-    ColumnResolutionError,
     SqlParseError,
     UnauthorizedAccessError,
-    UnsupportedFeatureError,
     validate_select_sql,
 )
 
@@ -142,6 +142,15 @@ ALLOWED_QUERIES = [
     ),
     "SELECT id FROM sales USING SAMPLE 50 PERCENT",
     "SELECT id::VARCHAR FROM sales",
+    "SELECT * FROM range(3)",
+    (
+        "SELECT s.id FROM sales s ASOF JOIN sales p "
+        "ON s.created_at >= p.created_at"
+    ),
+    (
+        "SELECT s.id, x.amount FROM sales s, "
+        "LATERAL (SELECT s.amount AS amount) x"
+    ),
     (
         "SELECT date_trunc('day', created_at), strftime(created_at, '%Y'), "
         "regexp_matches(category, 'a') FROM sales"
@@ -153,7 +162,7 @@ ALLOWED_QUERIES = [
 
 @pytest.mark.parametrize("sql", ALLOWED_QUERIES)
 def test_supported_select_queries_validate_and_execute(connection, sql):
-    validated = validate_select_sql(sql, SCHEMAS, max_select_limit=2)
+    validated = validate_select_sql(sql, SCHEMAS)
 
     assert connection.execute(validated.sql).fetchall() is not None
 
@@ -176,12 +185,57 @@ def test_nested_and_recursive_queries_return_expected_rows(connection):
 @pytest.mark.parametrize(
     "sql",
     [
+        (
+            "WITH ranked AS (SELECT id, row_number() OVER (ORDER BY amount DESC) "
+            "AS position FROM sales) SELECT id FROM ranked WHERE position = 1"
+        ),
+        (
+            "SELECT id, row_number() OVER (ORDER BY amount DESC) AS position "
+            "FROM sales QUALIFY position = 1"
+        ),
+        "SELECT * FROM sales PIVOT (sum(amount) FOR category IN ('a', 'b'))",
+        "SELECT x FROM UNNEST([1, 2]) AS u(x)",
+        (
+            "SELECT coalesce(nullif(lower(category), 'z'), 'empty') AS value "
+            "FROM sales"
+        ),
+    ],
+)
+def test_native_select_queries_execute_in_workspace(tmp_path, sql):
+    manager = DatasetManager(tmp_path)
+    workspace_id = uuid4()
+    with manager._connection(workspace_id) as database:
+        database.execute(
+            "CREATE TABLE sales (id BIGINT, amount DOUBLE, category VARCHAR, "
+            "customer_id BIGINT, created_at TIMESTAMP)"
+        )
+        database.execute(
+            """
+            INSERT INTO sales VALUES
+                (1, 10, 'a', 1, '2024-01-01'),
+                (2, 20, 'b', 2, '2024-01-02'),
+                (3, 30, 'a', 1, '2024-01-03')
+            """
+        )
+
+    validated = validate_select_sql(sql, SCHEMAS)
+    result = manager.execute_select(
+        workspace_id, validated.sql, result_limit=100, timeout_seconds=5
+    )
+
+    assert result["row_count"] > 0
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         "SELECT * FROM secret_table",
         "SELECT * FROM information_schema.tables",
         "SELECT * FROM duckdb_tables()",
         "SELECT * FROM sqlite_master",
         "SELECT * FROM read_csv('secret.csv')",
         "SELECT * FROM read_parquet('secret.parquet')",
+        "SELECT * FROM READ_CSV('secret.csv') -- case and comment bypass",
         "SELECT * FROM 'C:\\private\\secret.csv'",
         "WITH x AS (SELECT * FROM secret_table) SELECT * FROM x",
         "SELECT * FROM (SELECT * FROM secret_table) nested",
@@ -223,6 +277,7 @@ def test_cte_cannot_shadow_an_unuploaded_physical_table(tmp_path):
         "PRAGMA version",
         "INSTALL httpfs",
         "LOAD httpfs",
+        "sEt threads = 2 -- case and comment bypass",
         "SELECT * FROM sales; DROP TABLE sales",
         "INSERT INTO sales (id) VALUES (9)",
     ],
@@ -233,27 +288,40 @@ def test_non_read_statements_and_multiple_statements_are_rejected(sql):
         validate_select_sql(sql, SCHEMAS)
 
 
-def test_column_resolution_error_names_missing_column():
-    with pytest.raises(ColumnResolutionError, match="missing_column"):
-        validate_select_sql(
-            "SELECT missing_column FROM sales",
-            SCHEMAS,
-        )
+def test_duckdb_binder_resolves_missing_columns(connection):
+    validated = validate_select_sql("SELECT missing_column FROM sales", SCHEMAS)
+
+    with pytest.raises(duckdb.Error, match="missing_column"):
+        connection.execute(validated.sql)
 
 
 def test_invalid_sql_has_a_parse_error():
-    with pytest.raises(SqlParseError, match="invalid or could not be parsed"):
+    with pytest.raises(SqlParseError, match="DuckDB could not parse SQL"):
         validate_select_sql("SELECT FROM", SCHEMAS)
 
 
-def test_duckdb_parser_fallback_reports_unsupported_sql(monkeypatch):
+def test_duckdb_parser_fallback_accepts_native_syntax(connection, monkeypatch):
     def unsupported_parse(*args, **kwargs):
         raise ParseError("not recognized by sqlglot")
 
     monkeypatch.setattr(sql_validator, "parse", unsupported_parse)
 
-    with pytest.raises(UnsupportedFeatureError, match="DuckDB accepts this SQL"):
-        validate_select_sql("SELECT 1", SCHEMAS)
+    validated = validate_select_sql("SELECT * FROM range(3)", SCHEMAS)
+
+    assert connection.execute(validated.sql).fetchall() == [(0,), (1,), (2,)]
+
+
+def test_duckdb_parser_fallback_still_blocks_external_functions(monkeypatch):
+    def unsupported_parse(*args, **kwargs):
+        raise ParseError("not recognized by sqlglot")
+
+    monkeypatch.setattr(sql_validator, "parse", unsupported_parse)
+
+    with pytest.raises(UnauthorizedAccessError, match="read_csv"):
+        validate_select_sql(
+            "SELECT * FROM read_csv('secret.csv')",
+            SCHEMAS,
+        )
 
 
 def test_execution_cap_is_applied_when_fetching_without_rewriting_query(tmp_path):
@@ -277,8 +345,12 @@ def test_execution_cap_is_applied_when_fetching_without_rewriting_query(tmp_path
 
 
 def test_user_query_connection_disables_external_access_and_locks_configuration(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
+    settings = Settings(query_memory_limit_mb=128, query_threads=3)
+    monkeypatch.setattr(
+        dataset_manager_module, "get_settings", lambda: settings
+    )
     manager = DatasetManager(tmp_path)
     workspace_id = uuid4()
     with manager._connection(workspace_id) as database:
@@ -288,5 +360,11 @@ def test_user_query_connection_disables_external_access_and_locks_configuration(
         assert database.execute(
             "SELECT current_setting('enable_external_access')"
         ).fetchone()[0] is False
+        assert database.execute(
+            "SELECT current_setting('threads')"
+        ).fetchone()[0] == 3
+        assert "MiB" in database.execute(
+            "SELECT current_setting('memory_limit')"
+        ).fetchone()[0]
         with pytest.raises(duckdb.Error):
             database.execute("SET enable_external_access = true")

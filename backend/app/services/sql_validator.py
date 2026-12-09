@@ -1,13 +1,14 @@
 import json
 import re
-from collections import Counter
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 import duckdb
 from sqlglot import exp, parse
-from sqlglot.errors import ParseError, SqlglotError
-from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope
+
+from app.core.config import get_settings
 
 BLOCKED_FUNCTIONS = {
     "current_setting",
@@ -89,10 +90,6 @@ class UnsupportedFeatureError(SQLValidationError):
     """Raised when valid DuckDB SQL cannot be safely analyzed."""
 
 
-class ColumnResolutionError(SQLValidationError):
-    """Raised when a column reference cannot be resolved in its query scope."""
-
-
 class JoinAmbiguityError(SQLValidationError):
     """Raised when a join key cannot be safely established from the data."""
 
@@ -114,7 +111,6 @@ class ValidatedSQL:
     target_table: str
     relationships: list[JoinReference]
     preview_sql: str = ""
-    execution_sql: str = ""
     materialization_sql: str = ""
 
 
@@ -207,10 +203,11 @@ def _apply_case_insensitive_text_filters(
     where: exp.Expression | None,
     aliases: dict[str, str],
     schema_lookup: dict[str, dict[str, str]],
-) -> None:
+) -> bool:
     if where is None:
-        return
+        return False
 
+    changed = False
     comparison_types = (
         exp.EQ,
         exp.NEQ,
@@ -236,6 +233,7 @@ def _apply_case_insensitive_text_filters(
             ):
                 comparison.set("this", _lower_text_operand(left))
                 comparison.set("expression", _lower_text_operand(right))
+                changed = True
         elif isinstance(comparison, exp.In) and _text_column(
             comparison.this, aliases, schema_lookup
         ):
@@ -254,6 +252,8 @@ def _apply_case_insensitive_text_filters(
                         for value in comparison.expressions
                     ],
                 )
+                changed = True
+    return changed
 
 
 def _strip_parentheses(node: exp.Expression) -> exp.Expression:
@@ -275,8 +275,8 @@ def _flatten_join_equalities(node: exp.Expression) -> list[exp.EQ]:
     )
 
 
-def _is_path_or_system_table(table: exp.Table) -> bool:
-    name = table.name.casefold()
+def _is_path_or_system_table_name(table_name: str) -> bool:
+    name = table_name.casefold()
     if (
         name.startswith(RESERVED_TABLE_PREFIXES)
         or name.startswith(("http://", "https://", "s3://", "file://"))
@@ -300,195 +300,147 @@ def _is_path_or_system_table(table: exp.Table) -> bool:
     }
 
 
-def _source_alias_columns(expression: exp.Expression) -> list[str]:
-    alias = expression.args.get("alias")
-    if isinstance(alias, exp.TableAlias):
-        names = [column.name.casefold() for column in alias.args.get("columns") or []]
-        if names:
-            return names
-    if isinstance(expression, exp.Values):
-        first_row = next(iter(expression.expressions), None)
-        if isinstance(first_row, exp.Tuple):
-            return [f"column{index}" for index in range(len(first_row.expressions))]
-    if isinstance(expression, exp.Unnest):
-        return ["unnest"]
-    return []
-
-
-def _pivoted_columns(
-    source_columns: list[str], node: exp.Expression
-) -> list[str]:
-    result = list(source_columns)
-    for pivot in node.args.get("pivots") or []:
-        if not isinstance(pivot, exp.Pivot):
-            return ["*"]
-        if pivot.args.get("unpivot"):
-            field = next(iter(pivot.args.get("fields") or []), None)
-            if not isinstance(field, exp.In):
-                return ["*"]
-            unpivoted = {
-                expression.name.casefold()
-                for expression in field.expressions
-                if isinstance(expression, (exp.Column, exp.Identifier))
-            }
-            key_name = field.this.name.casefold()
-            value_names = [
-                expression.alias_or_name.casefold()
-                for expression in pivot.args.get("expressions") or []
-                if expression.alias_or_name
-            ]
-            result = [name for name in result if name not in unpivoted]
-            result.extend([key_name, *value_names])
-            continue
-
-        consumed = {
-            field.this.name.casefold()
-            for field in pivot.args.get("fields") or []
-            if isinstance(field, exp.In) and isinstance(field.this, exp.Column)
-        }
-        consumed.update(
-            column.name.casefold()
-            for expression in pivot.args.get("expressions") or []
-            for column in expression.find_all(exp.Column)
-        )
-        generated = [
-            column.name.casefold()
-            for column in pivot.args.get("columns") or []
-            if isinstance(column, exp.Identifier)
-        ]
-        if not generated:
-            return ["*"]
-        result = [name for name in result if name not in consumed]
-        result.extend(generated)
-    return result
-
-
-def _scope_output_columns(
-    scope: Scope,
-    source_columns: dict[str, list[str]],
-    star_columns: dict[str, list[str]],
-) -> list[str]:
-    query = scope.expression
-    if isinstance(query, exp.Values):
-        return _source_alias_columns(query)
-
-    projections = getattr(query, "expressions", [])
-    output: list[str] = []
-    for projection in projections:
-        if isinstance(projection, exp.Star) or (
-            isinstance(projection, exp.Column) and projection.is_star
-        ):
-            qualifier = (
-                projection.table.casefold()
-                if isinstance(projection, exp.Column)
-                else ""
-            )
-            star = projection.this if isinstance(projection, exp.Column) else projection
-            excluded = {
-                column.name.casefold()
-                for column in star.args.get("except_") or []
-                if isinstance(column, exp.Column)
-            }
-            aliases = (
-                [qualifier]
-                if qualifier
-                else list(source_columns)
-            )
-            for alias in aliases:
-                output.extend(
-                    name
-                    for name in star_columns.get(
-                        alias, source_columns.get(alias, [])
-                    )
-                    if name not in excluded
-                )
-            continue
-        name = projection.alias_or_name.casefold()
-        if name:
-            output.append(name)
-
-    if output:
-        return output
-    return [
-        name.casefold()
-        for name in getattr(query, "named_selects", [])
-        if name and name != "*"
-    ]
-
-
-def _columns_in_scope(scope: Scope) -> list[exp.Column]:
-    query_types = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Values)
-    columns = []
-    for column in scope.expression.find_all(exp.Column):
-        parent = column.parent
-        while parent is not None and not isinstance(parent, query_types):
-            parent = parent.parent
-        if parent is scope.expression:
-            columns.append(column)
-    return columns
-
-
-def _validate_scope_columns(
-    scope: Scope,
-    scope_sources: dict[int, dict[str, list[str]]],
-) -> None:
-    projection_aliases = {
-        projection.alias.casefold()
-        for projection in getattr(scope.expression, "expressions", [])
-        if projection.alias
-    }
-    projection_aliases.update(
-        name.casefold()
-        for name in getattr(scope.expression, "named_selects", [])
-        if name and name != "*"
+def _is_blocked_function(name: str) -> bool:
+    normalized = name.casefold()
+    return normalized in BLOCKED_FUNCTIONS or normalized.startswith(
+        ("duckdb_", "pragma_", "read_", "write_", "http_")
     )
 
-    def matching_sources(name: str, current: Scope) -> list[str]:
-        current_sources = scope_sources.get(id(current), {})
-        return [
-            alias
-            for alias, columns in current_sources.items()
-            if name in columns
-        ]
 
-    def resolve(column: exp.Column) -> None:
-        if column.is_star:
-            return
-        name = column.name.casefold()
-        qualifier = column.table.casefold()
-        current: Scope | None = scope
-        if qualifier:
-            while current is not None:
-                current_sources = scope_sources.get(id(current), {})
-                if qualifier in current_sources:
-                    if name not in current_sources[qualifier]:
-                        raise ColumnResolutionError(
-                            f"Column '{column.name}' was not found in "
-                            f"'{column.table}'."
-                        )
-                    return
-                current = current.parent
-            raise ColumnResolutionError(
-                f"Column qualifier '{column.table}' was not found."
+def _walk_json_nodes(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_json_nodes(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_json_nodes(child)
+
+
+def _validate_duckdb_select_ast(
+    node: dict[str, Any],
+    schemas: dict[str, list[dict[str, str]]],
+    physical_table_names: set[str] | None,
+) -> None:
+    schema_names = {name.casefold() for name in schemas}
+    cte_names: set[str] = set()
+    for item in _walk_json_nodes(node):
+        cte_map = item.get("cte_map")
+        if not isinstance(cte_map, dict):
+            continue
+        entries = cte_map.get("map")
+        if not isinstance(entries, list):
+            raise UnsupportedFeatureError(
+                "DuckDB returned an unexpected CTE structure."
+            )
+        cte_names.update(
+            entry["key"].casefold()
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("key"), str)
+        )
+    if physical_table_names is not None:
+        shadowed = cte_names.intersection(
+            {name.casefold() for name in physical_table_names} - schema_names
+        )
+        if shadowed:
+            name = sorted(shadowed)[0]
+            raise UnauthorizedAccessError(
+                f"CTE name '{name}' conflicts with an unauthorized physical table."
             )
 
-        while current is not None:
-            matches = matching_sources(name, current)
-            if len(matches) == 1:
-                return
-            if len(matches) > 1:
-                raise ColumnResolutionError(
-                    f"Column '{column.name}' is ambiguous; qualify it with an alias."
-                )
-            if current is scope and (
-                name in projection_aliases and _is_group_or_order_reference(column)
-            ):
-                return
-            current = current.parent
-        raise ColumnResolutionError(f"Column '{column.name}' was not found.")
+    reserved_cte_names = {
+        "information_schema",
+        "pg_catalog",
+        "sqlite_master",
+        "sqlite_schema",
+        "main",
+        "temp",
+    }
+    for name in cte_names:
+        if name in reserved_cte_names or name.startswith(RESERVED_TABLE_PREFIXES):
+            raise UnauthorizedAccessError(
+                f"CTE name '{name}' conflicts with a reserved system table."
+            )
 
-    for column in _columns_in_scope(scope):
-        resolve(column)
+    for item in _walk_json_nodes(node):
+        function_name = item.get("function_name")
+        if isinstance(function_name, str) and _is_blocked_function(function_name):
+            raise UnauthorizedAccessError(
+                f"Function '{function_name.casefold()}' is not allowed."
+            )
+        if item.get("type") == "BASE_TABLE":
+            name = item.get("table_name")
+            if (
+                not isinstance(name, str)
+                or not name
+                or item.get("schema_name")
+                or item.get("catalog_name")
+                or _is_path_or_system_table_name(name)
+            ):
+                raise UnauthorizedAccessError(
+                    "Qualified, system, or external table sources are not allowed."
+                )
+            normalized = name.casefold()
+            if normalized not in cte_names and normalized not in schema_names:
+                raise UnauthorizedAccessError(
+                    f"Table '{name}' is not available in this workspace."
+                )
+        if item.get("type") == "TABLE_FUNCTION":
+            function = item.get("function")
+            if not isinstance(function, dict) or not isinstance(
+                function.get("function_name"), str
+            ):
+                raise UnsupportedFeatureError(
+                    "DuckDB could not safely analyze a table function."
+                )
+            if function.get("schema") or function.get("catalog"):
+                raise UnauthorizedAccessError(
+                    "Qualified table functions are not allowed."
+                )
+        if item.get("into"):
+            raise UnauthorizedAccessError("SELECT INTO is not allowed.")
+
+
+def _parse_duckdb_statement(sql: str) -> tuple[str, dict[str, Any] | None]:
+    settings = get_settings()
+    try:
+        with duckdb.connect(":memory:") as connection:
+            connection.execute(
+                "SET memory_limit = ?",
+                [f"{settings.query_memory_limit_mb}MB"],
+            )
+            connection.execute("SET threads = ?", [settings.query_threads])
+            connection.execute("SET enable_external_access = false")
+            connection.execute("SET lock_configuration = true")
+            statements = connection.extract_statements(sql)
+            if len(statements) != 1:
+                raise SqlParseError("Only one SQL statement is allowed.")
+            statement_type = str(statements[0].type).split(".")[-1].casefold()
+            if statement_type != "select":
+                return statement_type, None
+            parser_result = connection.execute(
+                "SELECT json_serialize_sql(?)", [sql]
+            ).fetchone()
+        payload = json.loads(parser_result[0]) if parser_result else {}
+    except SqlParseError:
+        raise
+    except duckdb.Error as error:
+        raise SqlParseError(f"DuckDB could not parse SQL: {error}") from error
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise UnsupportedFeatureError(
+            "DuckDB could not safely analyze this SQL."
+        ) from error
+
+    if payload.get("error"):
+        return statement_type, None
+    statements_payload = payload.get("statements")
+    if not isinstance(statements_payload, list) or len(statements_payload) != 1:
+        return statement_type, None
+    statement_payload = statements_payload[0]
+    if not isinstance(statement_payload, dict):
+        return statement_type, None
+    node = statement_payload.get("node")
+    return statement_type, node if isinstance(node, dict) else None
 
 
 def _extract_simple_join_references(
@@ -567,16 +519,6 @@ def _extract_simple_join_references(
     return references
 
 
-def _is_group_or_order_reference(column: exp.Column) -> bool:
-    parent = column.parent
-    query_types = (exp.Select, exp.Union, exp.Intersect, exp.Except)
-    while parent is not None and not isinstance(parent, query_types):
-        if isinstance(parent, (exp.Group, exp.Order, exp.Qualify)):
-            return True
-        parent = parent.parent
-    return False
-
-
 def _join_type(join: exp.Join) -> str:
     side = (join.args.get("side") or "").upper()
     kind = (join.args.get("kind") or "").upper()
@@ -595,137 +537,38 @@ def _validated_select(
     expression: exp.Expression,
     sql: str,
     schemas: dict[str, list[dict[str, str]]],
-    max_select_limit: int | None,
-    physical_table_names: set[str] | None,
 ) -> ValidatedSQL:
     schema_lookup = _schema_lookup(schemas)
+    source_tables: dict[int, dict[str, str]] = {}
+    scopes: list[Scope] = []
     try:
         scopes = list(traverse_scope(expression))
-    except SqlglotError as error:
-        raise UnsupportedFeatureError(
-            "This DuckDB query could not be analyzed safely."
-        ) from error
-    if not scopes and not isinstance(expression, exp.Values):
-        raise UnsupportedFeatureError(
-            "This DuckDB query could not be analyzed safely."
-        )
+        for scope in scopes:
+            aliases: dict[str, str] = {}
+            for alias, (_, source) in scope.selected_sources.items():
+                if isinstance(source, exp.Table):
+                    table_name = source.name.casefold()
+                    if table_name in schema_lookup:
+                        aliases[alias.casefold()] = table_name
+            source_tables[id(scope)] = aliases
+    except (SqlglotError, KeyError, AttributeError):
+        scopes = []
+        source_tables = {}
 
-    scope_sources: dict[int, dict[str, list[str]]] = {}
-    scope_outputs: dict[int, list[str]] = {}
-    source_tables: dict[int, dict[str, str]] = {}
-    cte_names = {
-        cte.alias_or_name.casefold() for cte in expression.find_all(exp.CTE)
-    }
-    allowed_table_names = set(schema_lookup)
-    if physical_table_names is not None:
-        shadowed_tables = cte_names.intersection(
-            physical_table_names - allowed_table_names
-        )
-        if shadowed_tables:
-            table_name = sorted(shadowed_tables)[0]
-            raise UnauthorizedAccessError(
-                f"CTE name '{table_name}' conflicts with an unauthorized physical table."
-            )
-    reserved_names = {
-        "information_schema",
-        "pg_catalog",
-        "sqlite_master",
-        "sqlite_schema",
-        "main",
-        "temp",
-    }
-    for cte_name in cte_names:
-        if (
-            cte_name in reserved_names
-            or cte_name.startswith(RESERVED_TABLE_PREFIXES)
-        ):
-            raise UnauthorizedAccessError(
-                f"CTE name '{cte_name}' conflicts with a reserved system table."
-            )
-
-    for scope in scopes:
-        columns_by_alias: dict[str, list[str]] = {}
-        star_columns_by_alias: dict[str, list[str]] = {}
-        tables_by_alias: dict[str, str] = {}
-        try:
-            selected_sources = list(scope.selected_sources.items())
-        except SqlglotError as error:
-            raise UnsupportedFeatureError(
-                "This DuckDB query source could not be analyzed safely."
-            ) from error
-        for alias, (node, source) in selected_sources:
-            alias_key = alias.casefold()
-            if isinstance(source, Scope):
-                if source.scope_type == ScopeType.UDTF:
-                    if not isinstance(source.expression, exp.Unnest):
-                        raise UnauthorizedAccessError(
-                            "Table functions are not allowed as query sources."
-                        )
-                    source_columns = _source_alias_columns(source.expression)
-                    star_columns = source_columns
-                else:
-                    source_columns = scope_outputs.get(id(source), [])
-                    star_columns = _pivoted_columns(source_columns, node)
-                    if node.args.get("pivots"):
-                        source_columns = list(
-                            dict.fromkeys(source_columns + star_columns)
-                        )
-            elif isinstance(source, exp.Table):
-                table = source
-                if (
-                    table.db
-                    or table.catalog
-                    or not isinstance(table.this, exp.Identifier)
-                    or _is_path_or_system_table(table)
-                ):
-                    raise UnauthorizedAccessError(
-                        f"Table source '{table.sql(dialect='duckdb')}' is not allowed."
-                    )
-                table_name = table.name.casefold()
-                if table_name not in schema_lookup:
-                    raise UnauthorizedAccessError(
-                        f"Table '{table.name}' is not available in this workspace."
-                    )
-                tables_by_alias[alias_key] = table_name
-                source_columns = list(schema_lookup[table_name])
-                star_columns = _pivoted_columns(source_columns, node)
-                if node.args.get("pivots"):
-                    source_columns = list(
-                        dict.fromkeys(source_columns + star_columns)
-                    )
-            else:
-                raise UnsupportedFeatureError(
-                    "This DuckDB query source could not be analyzed safely."
-                )
-            columns_by_alias[alias_key] = source_columns
-            star_columns_by_alias[alias_key] = star_columns
-
-        scope_sources[id(scope)] = columns_by_alias
-        source_tables[id(scope)] = tables_by_alias
-        scope_outputs[id(scope)] = _scope_output_columns(
-            scope, columns_by_alias, star_columns_by_alias
-        )
-        if scope.scope_type == ScopeType.CTE:
-            cte = scope.expression.parent
-            if isinstance(cte, exp.CTE):
-                cte_columns = _source_alias_columns(cte)
-                if cte_columns:
-                    scope_outputs[id(scope)] = cte_columns
-
-    for scope in scopes:
-        _validate_scope_columns(scope, scope_sources)
-
-    relationships = _extract_simple_join_references(
-        scopes, source_tables, schema_lookup
+    relationships = (
+        _extract_simple_join_references(scopes, source_tables, schema_lookup)
+        if scopes
+        else []
     )
-    if isinstance(expression, exp.Select):
+    text_filters_changed = False
+    if scopes and isinstance(expression, exp.Select):
         root_scope = next(
             (scope for scope in scopes if scope.expression is expression), None
         )
         aliases = source_tables.get(id(root_scope), {}) if root_scope else {}
         where = expression.args.get("where")
         if aliases:
-            _apply_case_insensitive_text_filters(
+            text_filters_changed = _apply_case_insensitive_text_filters(
                 where.this if where is not None else None, aliases, schema_lookup
             )
 
@@ -736,7 +579,11 @@ def _validated_select(
         materialization_sql = materialization_expression.sql(dialect="duckdb")
 
     return ValidatedSQL(
-        sql=expression.sql(dialect="duckdb"),
+        sql=(
+            expression.sql(dialect="duckdb")
+            if text_filters_changed
+            else sql.strip()
+        ),
         operation_type="select",
         target_table="",
         relationships=relationships,
@@ -1007,6 +854,8 @@ def _validated_mutation(
     elif isinstance(expression, exp.Drop):
         operation_type = "drop_table"
         drop_tables = expression.args.get("tables") or []
+        if not drop_tables and isinstance(expression.this, exp.Table):
+            drop_tables = [expression.this]
         if (
             expression.args.get("kind") != "TABLE"
             or any(
@@ -1064,100 +913,81 @@ def _validated_mutation(
 def validate_query_sql(
     sql: str,
     schemas: dict[str, list[dict[str, str]]],
-    max_select_limit: int | None = None,
     allow_unconditional_delete: bool = False,
     physical_table_names: set[str] | None = None,
 ) -> ValidatedSQL:
+    statement_type, duckdb_ast = _parse_duckdb_statement(sql)
+    if statement_type == "select":
+        try:
+            expressions = parse(sql, read="duckdb")
+        except SqlglotError:
+            if duckdb_ast is None:
+                raise UnsupportedFeatureError(
+                    "DuckDB parsed this SELECT, but its sources could not be safely analyzed."
+                )
+            _validate_duckdb_select_ast(
+                duckdb_ast, schemas, physical_table_names
+            )
+            return ValidatedSQL(
+                sql=sql.strip(),
+                operation_type="select",
+                target_table="",
+                relationships=[],
+            )
+        if len(expressions) != 1 or expressions[0] is None:
+            return ValidatedSQL(
+                sql=sql.strip(),
+                operation_type="select",
+                target_table="",
+                relationships=[],
+            )
+        expression = expressions[0]
+        read_query_types = (
+            exp.Select,
+            exp.Union,
+            exp.Intersect,
+            exp.Except,
+            exp.Values,
+        )
+        if not isinstance(expression, read_query_types):
+            raise UnauthorizedAccessError(
+                f"{type(expression).__name__.upper()} statements are not allowed."
+            )
+        if duckdb_ast is None:
+            raise UnsupportedFeatureError(
+                "DuckDB parsed this SELECT, but its sources could not be safely analyzed."
+            )
+        _validate_duckdb_select_ast(
+            duckdb_ast, schemas, physical_table_names
+        )
+        if isinstance(expression, exp.Select) and expression.args.get("into"):
+            raise UnauthorizedAccessError("SELECT INTO is not allowed.")
+        return _validated_select(expression, sql, schemas)
+
+    if statement_type not in {"insert", "update", "delete", "create", "drop"}:
+        raise UnauthorizedAccessError(
+            f"{statement_type.upper()} statements are not allowed."
+        )
+
     try:
         expressions = parse(sql, read="duckdb")
-    except ParseError as error:
-        try:
-            with duckdb.connect(":memory:") as connection:
-                connection.execute("SET enable_external_access = false")
-                connection.execute("SET lock_configuration = true")
-                parser_result = connection.execute(
-                    "SELECT json_serialize_sql(?)", [sql]
-                ).fetchone()
-            payload = json.loads(parser_result[0]) if parser_result else {}
-            if payload.get("error"):
-                raise SqlParseError(
-                    "SQL is invalid or could not be parsed."
-                ) from error
-        except SqlParseError:
-            raise
-        except (duckdb.Error, TypeError, ValueError, json.JSONDecodeError) as parser_error:
-            raise UnsupportedFeatureError(
-                "DuckDB's parser could not verify this SQL for safe analysis."
-            ) from parser_error
+    except SqlglotError as error:
         raise UnsupportedFeatureError(
-            "DuckDB accepts this SQL, but QueryPilot cannot safely analyze it yet."
+            f"DuckDB parsed this {statement_type.upper()} statement, but it does "
+            "not fit the supported mutation policy."
         ) from error
 
     if len(expressions) != 1 or expressions[0] is None:
-        raise SqlParseError("Only one SQL statement is allowed.")
+        raise UnsupportedFeatureError(
+            "DuckDB parsed this statement, but QueryPilot could not safely analyze it."
+        )
     expression = expressions[0]
-    for function in expression.find_all(exp.Func):
-        function_name = function.name.casefold()
-        if (
-            function_name in BLOCKED_FUNCTIONS
-            or function_name.startswith(
-                ("duckdb_", "pragma_", "read_", "write_", "http_")
-            )
-        ):
-            raise UnauthorizedAccessError(
-                f"Function '{function_name}' is not allowed."
-            )
-    if isinstance(expression, exp.Select) and expression.args.get("into"):
-        raise UnauthorizedAccessError("SELECT INTO is not allowed.")
-
-    read_query_types = (
-        exp.Select,
-        exp.Union,
-        exp.Intersect,
-        exp.Except,
-        exp.Values,
-    )
-    if isinstance(expression, read_query_types):
-        return _validated_select(
-            expression, sql, schemas, max_select_limit, physical_table_names
-        )
-    if type(expression).__name__.casefold() in {
-        "attach",
-        "detach",
-        "copy",
-        "export",
-        "import",
-        "install",
-        "load",
-        "pragma",
-        "set",
-        "call",
-        "alter",
-        "command",
-    }:
-        raise UnauthorizedAccessError(
-            f"{type(expression).__name__.upper()} statements are not allowed."
-        )
     if not isinstance(
         expression,
         (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop),
     ):
-        try:
-            with duckdb.connect(":memory:") as connection:
-                connection.execute("SET enable_external_access = false")
-                connection.execute("SET lock_configuration = true")
-                parser_result = connection.execute(
-                    "SELECT json_serialize_sql(?)", [sql]
-                ).fetchone()
-            payload = json.loads(parser_result[0]) if parser_result else {}
-        except (duckdb.Error, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise UnsupportedFeatureError(
-                "DuckDB's parser could not verify this SQL for safe analysis."
-            ) from error
-        if payload.get("error"):
-            raise SqlParseError("SQL is invalid or could not be parsed.")
-        raise UnsupportedFeatureError(
-            "DuckDB accepts this statement, but QueryPilot cannot safely analyze it."
+        raise UnauthorizedAccessError(
+            f"{statement_type.upper()} statements are not allowed."
         )
     return _validated_mutation(
         expression,
@@ -1169,80 +999,20 @@ def validate_query_sql(
 def validate_select_sql(
     sql: str,
     schemas: dict[str, list[dict[str, str]]],
-    max_select_limit: int | None = None,
     physical_table_names: set[str] | None = None,
 ) -> ValidatedSQL:
-    try:
-        expressions = parse(sql, read="duckdb")
-    except ParseError:
-        return validate_query_sql(
-            sql,
-            schemas,
-            max_select_limit,
-            physical_table_names=physical_table_names,
-        )
-    if len(expressions) != 1:
-        return validate_query_sql(
-            sql,
-            schemas,
-            max_select_limit,
-            physical_table_names=physical_table_names,
-        )
-    if not isinstance(
-        expressions[0],
-        (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Values),
-    ):
+    statement_type, _ = _parse_duckdb_statement(sql)
+    if statement_type != "select":
         raise UnauthorizedAccessError(
             "Only read-only SELECT-family queries are allowed."
         )
     validated = validate_query_sql(
         sql,
         schemas,
-        max_select_limit,
         physical_table_names=physical_table_names,
     )
+    if validated.operation_type != "select":
+        raise UnauthorizedAccessError(
+            "Only read-only SELECT-family queries are allowed."
+        )
     return validated
-
-
-def validate_declared_relationships(
-    references: list[JoinReference], declared: list[Any]
-) -> None:
-    def key(
-        left_table: str,
-        left_column: str,
-        right_table: str,
-        right_column: str,
-        join_type: str,
-    ) -> tuple[Any, ...]:
-        endpoints = sorted(
-            (
-                (left_table.casefold(), left_column.casefold()),
-                (right_table.casefold(), right_column.casefold()),
-            )
-        )
-        return endpoints[0], endpoints[1], join_type.casefold()
-
-    actual = Counter(
-        key(
-            reference.left_table,
-            reference.left_column,
-            reference.right_table,
-            reference.right_column,
-            reference.join_type,
-        )
-        for reference in references
-    )
-    supplied = Counter(
-        key(
-            relationship.left_table,
-            relationship.left_column,
-            relationship.right_table,
-            relationship.right_column,
-            relationship.join_type,
-        )
-        for relationship in declared
-    )
-    if actual != supplied:
-        raise SQLValidationError(
-            "The structured join explanation does not match the SQL join conditions."
-        )

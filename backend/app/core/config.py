@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     max_total_upload_mb: int = Field(default=100, gt=0, le=1024)
     query_timeout_seconds: int = Field(default=30, gt=0, le=300)
     query_result_limit: int = Field(default=500, gt=0, le=10000)
+    query_memory_limit_mb: int = Field(default=1024, gt=0, le=1048576)
+    query_threads: int = Field(default=2, gt=0, le=64)
     fuzzy_candidate_limit: int = Field(default=2000, gt=0, le=5000)
     large_mutation_confirmation_threshold: int = Field(default=1000, gt=0)
 

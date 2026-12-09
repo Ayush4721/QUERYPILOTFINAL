@@ -11,6 +11,21 @@ def test_health_endpoint(client: TestClient):
     assert response.headers["x-frame-options"] == "DENY"
 
 
+def test_cors_preflight_allows_row_updates(client: TestClient):
+    response = client.options(
+        "/api/datasets/events/rows/1",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "content-type,x-workspace-id",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "PATCH" in response.headers["access-control-allow-methods"]
+
+
 def test_readiness_endpoint(client: TestClient, tmp_path, monkeypatch):
     settings = Settings(database_root=str(tmp_path / "workspaces"))
     monkeypatch.setattr(health_api, "get_settings", lambda: settings)

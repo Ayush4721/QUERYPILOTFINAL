@@ -31,8 +31,17 @@ class UploadResponse(BaseModel):
 
 class DatasetPreviewResponse(DatasetModel):
     rows: list[dict[str, Any]]
+    row_ids: list[int] | None = None
     limit: int
     offset: int
+
+
+class DatasetRowRequest(BaseModel):
+    values: dict[str, Any]
+
+
+class DatasetRowUpdateRequest(BaseModel):
+    values: dict[str, Any]
 
 
 class DeleteDatasetResponse(BaseModel):

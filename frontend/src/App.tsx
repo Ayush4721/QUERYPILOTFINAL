@@ -1,5 +1,6 @@
 import {
   ChangeEvent,
+  FormEvent,
   Suspense,
   lazy,
   useCallback,
@@ -7,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   api,
   Dataset,
@@ -276,6 +278,75 @@ export default function App() {
       setDeletionPreview(await api.previewDatasetDeletion(dataset.table_name));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not preview dataset removal.");
+    }
+  }
+
+  async function handleAddRow(
+    dataset: Dataset,
+    values: Record<string, unknown>,
+  ) {
+    setError("");
+    setMessage("");
+    const updatedDataset = await api.insertDatasetRow(dataset.table_name, values);
+    await refreshAfterRowMutation(updatedDataset, "A row was added");
+  }
+
+  async function handleUpdateRow(
+    dataset: Dataset,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) {
+    setError("");
+    setMessage("");
+    const updatedDataset = await api.updateDatasetRow(
+      dataset.table_name,
+      rowId,
+      values,
+    );
+    await refreshAfterRowMutation(updatedDataset, "Row updated");
+  }
+
+  async function handleDeleteRow(dataset: Dataset, rowId: number) {
+    setError("");
+    setMessage("");
+    const updatedDataset = await api.deleteDatasetRow(
+      dataset.table_name,
+      rowId,
+    );
+    await refreshAfterRowMutation(updatedDataset, "Row deleted");
+  }
+
+  async function refreshAfterRowMutation(
+    updatedDataset: Dataset,
+    successMessage: string,
+  ) {
+    setDatasets((current) =>
+      current.map((item) =>
+        item.table_name === updatedDataset.table_name ? updatedDataset : item,
+      ),
+    );
+    setMessage(`${successMessage} in ${updatedDataset.source_name}.`);
+
+    try {
+      if (activeTableRef.current === updatedDataset.table_name) {
+        await loadWorkspacePreview(updatedDataset.table_name, true);
+      }
+      if (preview?.table_name === updatedDataset.table_name) {
+        const lastOffset =
+          Math.floor(Math.max(0, updatedDataset.row_count - 1) / preview.limit) *
+          preview.limit;
+        setPreview(
+          await api.preview(
+            updatedDataset.table_name,
+            Math.min(preview.offset, lastOffset),
+            preview.limit,
+          ),
+        );
+      }
+    } catch (cause) {
+      const causeMessage =
+        cause instanceof Error ? cause.message : "the refresh request failed";
+      setError(`The row change succeeded, but its preview could not refresh: ${causeMessage}`);
     }
   }
 
@@ -796,6 +867,9 @@ export default function App() {
             onCancelMutation={cancelMutationPreview}
             onDownload={handleDownload}
             downloadingTable={downloadingTable}
+            onAddRow={handleAddRow}
+            onUpdateRow={handleUpdateRow}
+            onDeleteRow={handleDeleteRow}
             onPreviewMaterialization={handlePreviewMaterialization}
             onConfirmMaterialization={handleConfirmMaterialization}
             onCancelMaterialization={cancelMaterializationPreview}
@@ -814,6 +888,9 @@ export default function App() {
             deleting={deleting}
             onUpload={handleUpload}
             onDelete={handleDelete}
+            onAddRow={handleAddRow}
+            onUpdateRow={handleUpdateRow}
+            onDeleteRow={handleDeleteRow}
             onPreview={handlePreview}
             onDownload={handleDownload}
             downloadingTable={downloadingTable}
@@ -1073,6 +1150,16 @@ interface DatasetManagerViewProps {
   deleting: boolean;
   onUpload: (event: ChangeEvent<HTMLInputElement>) => void;
   onDelete: (dataset: Dataset) => void;
+  onAddRow: (
+    dataset: Dataset,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onUpdateRow: (
+    dataset: Dataset,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onDeleteRow: (dataset: Dataset, rowId: number) => Promise<void>;
   onPreview: (dataset: Dataset) => void;
   onDownload: (
     dataset: DatasetPreview,
@@ -1097,6 +1184,9 @@ function DatasetManagerView({
   deleting,
   onUpload,
   onDelete,
+  onAddRow,
+  onUpdateRow,
+  onDeleteRow,
   onPreview,
   onDownload,
   downloadingTable,
@@ -1104,6 +1194,8 @@ function DatasetManagerView({
   onCancelDelete,
   onClosePreview,
 }: DatasetManagerViewProps) {
+  const [rowEntryDataset, setRowEntryDataset] = useState<Dataset | null>(null);
+
   // Close the centered preview with the Escape key
   useEffect(() => {
     if (!preview) return;
@@ -1178,6 +1270,14 @@ function DatasetManagerView({
                 <div className="dataset-actions">
                   <button
                     className="small-button"
+                    onClick={() => {
+                      setRowEntryDataset(dataset);
+                    }}
+                  >
+                    Add row
+                  </button>
+                  <button
+                    className="small-button"
                     disabled={previewing === dataset.table_name}
                     onClick={() => onPreview(dataset)}
                   >
@@ -1224,9 +1324,19 @@ function DatasetManagerView({
               preview={preview}
               downloading={downloadingTable === preview.table_name}
               onDownload={onDownload}
+              onUpdateRow={onUpdateRow}
+              onDeleteRow={onDeleteRow}
             />
           </section>
         </div>
+      )}
+      {rowEntryDataset && (
+        <DatasetRowEntryDialog
+          dataset={rowEntryDataset}
+          mode="add"
+          onSave={onAddRow}
+          onClose={() => setRowEntryDataset(null)}
+        />
       )}
       {deletionPreview && (
         <div className="confirmation-backdrop">
@@ -1293,12 +1403,22 @@ function PreviewTable({
   preview,
   downloading,
   onDownload,
+  onUpdateRow,
+  onDeleteRow,
 }: {
   preview: DatasetPreview;
   downloading: boolean;
   onDownload: (dataset: DatasetPreview, format: "csv" | "xlsx") => void;
+  onUpdateRow: (
+    dataset: Dataset,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onDeleteRow: (dataset: Dataset, rowId: number) => Promise<void>;
 }) {
   const [format, setFormat] = useState<"csv" | "xlsx">("csv");
+  const canMutateRows =
+    preview.row_ids !== null && preview.row_ids.length === preview.rows.length;
 
   return (
     <section className="preview-panel">
@@ -1334,24 +1454,262 @@ function PreviewTable({
       {preview.rows.length === 0 ? (
         <div className="dataset-empty compact">This dataset has no rows.</div>
       ) : (
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>{preview.columns.map((column) => <th key={column.name}>{column.name}</th>)}</tr>
-            </thead>
-            <tbody>
-              {preview.rows.map((row, index) => (
-                <tr key={index}>
-                  {preview.columns.map((column) => (
-                    <td key={column.name}>{formatCell(row[column.name])}</td>
-                  ))}
+        <>
+          {preview.row_ids === null && (
+            <p className="row-actions-unavailable">
+              Row actions are unavailable for datasets with a "rowid" column.
+            </p>
+          )}
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  {preview.columns.map((column) => <th key={column.name}>{column.name}</th>)}
+                  {canMutateRows && <th className="row-actions-column">Actions</th>}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {preview.rows.map((row, index) => {
+                  const rowId = preview.row_ids?.[index];
+                  return (
+                    <tr key={rowId ?? index}>
+                      {preview.columns.map((column) => (
+                        <td key={column.name}>{formatCell(row[column.name])}</td>
+                      ))}
+                      {canMutateRows && rowId !== undefined && (
+                        <td className="row-actions-column">
+                          <DatasetRowActions
+                            dataset={preview}
+                            rowId={rowId}
+                            row={row}
+                            onUpdateRow={onUpdateRow}
+                            onDeleteRow={onDeleteRow}
+                          />
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
     </section>
+  );
+}
+
+function DatasetRowEntryDialog({
+  dataset,
+  mode,
+  initialValues,
+  onSave,
+  onClose,
+}: {
+  dataset: Dataset;
+  mode: "add" | "update";
+  initialValues?: Record<string, unknown>;
+  onSave: (
+    dataset: Dataset,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [rowValues, setRowValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      dataset.columns.map((column) => [
+        column.name,
+        initialValues?.[column.name] == null
+          ? ""
+          : typeof initialValues[column.name] === "object"
+            ? JSON.stringify(initialValues[column.name])
+            : String(initialValues[column.name]),
+      ]),
+    ),
+  );
+  const [addingRow, setAddingRow] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submitNewRow(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (addingRow) return;
+    setAddingRow(true);
+    setError("");
+    try {
+      const values = Object.fromEntries(
+        dataset.columns.map((column) => [
+          column.name,
+          rowValues[column.name] === "" ? null : rowValues[column.name],
+        ]),
+      );
+      await onSave(dataset, values);
+      onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not add the row.");
+    } finally {
+      setAddingRow(false);
+    }
+  }
+
+  return createPortal(
+    <div className="confirmation-backdrop">
+      <form
+        className="confirmation-dialog row-entry-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="row-entry-title"
+        onSubmit={(event) => void submitNewRow(event)}
+      >
+        <h2 id="row-entry-title">
+          {mode === "add" ? "Add a row to" : "Update a row in"}{" "}
+          {dataset.source_name}
+        </h2>
+        <p>Enter a value for each column. Leave a field blank to store NULL.</p>
+        <div className="row-entry-fields">
+          {dataset.columns.map((column) => (
+            <label key={column.name}>
+              <span>{column.name}<i>{column.type}</i></span>
+              <input
+                aria-label={column.name}
+                autoComplete="off"
+                placeholder="Leave blank for NULL"
+                value={rowValues[column.name] ?? ""}
+                onChange={(event) =>
+                  setRowValues((current) => ({
+                    ...current,
+                    [column.name]: event.target.value,
+                  }))
+                }
+              />
+            </label>
+          ))}
+        </div>
+        {error && <div className="notice failure" role="alert">{error}</div>}
+        <div className="confirmation-actions">
+          <button
+            type="button"
+            className="small-button"
+            disabled={addingRow}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button type="submit" className="small-button" disabled={addingRow}>
+            {addingRow ? (mode === "add" ? "Adding..." : "Updating...") : mode === "add" ? "Add row" : "Save changes"}
+          </button>
+        </div>
+      </form>
+    </div>,
+    document.body,
+  );
+}
+
+function DatasetRowActions({
+  dataset,
+  rowId,
+  row,
+  onUpdateRow,
+  onDeleteRow,
+}: {
+  dataset: Dataset;
+  rowId: number;
+  row: Record<string, unknown>;
+  onUpdateRow: (
+    dataset: Dataset,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onDeleteRow: (dataset: Dataset, rowId: number) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
+
+  async function deleteRow() {
+    if (deleting) return;
+    setDeleting(true);
+    setError("");
+    try {
+      await onDeleteRow(dataset, rowId);
+      setConfirmingDelete(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not delete the row.");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="row-actions">
+        <button
+          type="button"
+          className="small-button"
+          aria-label={`Update row ${rowId}`}
+          onClick={() => setEditing(true)}
+        >
+          Update
+        </button>
+        <button
+          type="button"
+          className="small-button danger"
+          aria-label={`Delete row ${rowId}`}
+          onClick={() => {
+            setError("");
+            setConfirmingDelete(true);
+          }}
+        >
+          Delete
+        </button>
+        {error && <span className="row-action-error" role="alert">{error}</span>}
+      </div>
+      {editing && (
+        <DatasetRowEntryDialog
+          dataset={dataset}
+          mode="update"
+          initialValues={row}
+          onSave={(targetDataset, values) =>
+            onUpdateRow(targetDataset, rowId, values)
+          }
+          onClose={() => setEditing(false)}
+        />
+      )}
+      {confirmingDelete &&
+        createPortal(
+          <div className="confirmation-backdrop">
+            <section
+              className="confirmation-dialog row-delete-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby={`delete-row-title-${rowId}`}
+            >
+              <h2 id={`delete-row-title-${rowId}`}>Delete this row?</h2>
+              <p>This action permanently removes this row from {dataset.source_name}.</p>
+              {error && <div className="notice failure" role="alert">{error}</div>}
+              <div className="confirmation-actions">
+                <button
+                  type="button"
+                  className="small-button"
+                  disabled={deleting}
+                  onClick={() => setConfirmingDelete(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="small-button danger"
+                  disabled={deleting}
+                  onClick={() => void deleteRow()}
+                >
+                  {deleting ? "Deleting..." : "Delete row"}
+                </button>
+              </div>
+            </section>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -1395,6 +1753,16 @@ interface QueryWorkspaceProps {
     format: "csv" | "xlsx",
   ) => void;
   downloadingTable: string;
+  onAddRow: (
+    dataset: Dataset,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onUpdateRow: (
+    dataset: Dataset,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) => Promise<void>;
+  onDeleteRow: (dataset: Dataset, rowId: number) => Promise<void>;
   onPreviewMaterialization: () => void;
   onConfirmMaterialization: () => void;
   onCancelMaterialization: () => void;
@@ -1429,11 +1797,29 @@ function QueryWorkspace({
   onCancelMutation,
   onDownload,
   downloadingTable,
+  onAddRow,
+  onUpdateRow,
+  onDeleteRow,
   onPreviewMaterialization,
   onConfirmMaterialization,
   onCancelMaterialization,
 }: QueryWorkspaceProps) {
   const [downloadFormat, setDownloadFormat] = useState<"csv" | "xlsx">("csv");
+  const [rowEntryDataset, setRowEntryDataset] =
+    useState<DatasetPreview | null>(null);
+  const queryResultRef = useRef<HTMLDivElement>(null);
+  const canMutateRows =
+    preview !== null &&
+    preview.row_ids !== null &&
+    preview.row_ids.length === preview.rows.length;
+  useEffect(() => {
+    if (result) {
+      queryResultRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }
+  }, [result]);
   const confirmationDialogRequired =
     result?.status === "preview_required" &&
     (result.operation_type === "drop_table" || result.large_mutation);
@@ -1513,6 +1899,15 @@ function QueryWorkspace({
           </div>
           {preview && (
             <div className="download-actions">
+              {preview.columns.length > 0 && (
+                <button
+                  type="button"
+                  className="small-button"
+                  onClick={() => setRowEntryDataset(preview)}
+                >
+                  Add row
+                </button>
+              )}
               <label>
                 <span className="visually-hidden">Dataset export format</span>
                 <select
@@ -1552,32 +1947,66 @@ function QueryWorkspace({
             This dataset has no columns or rows.
           </div>
         ) : (
-          <div className="table-scroll">
-            <table className="dataset-preview-table">
-              <thead>
-                <tr>{preview.columns.map((column) => <th key={column.name}>{column.name}</th>)}</tr>
-              </thead>
-              <tbody>
-                {preview.rows.length === 0 ? (
+          <>
+            {preview.row_ids === null && preview.rows.length > 0 && (
+              <p className="row-actions-unavailable">
+                Row actions are unavailable for datasets with a "rowid" column.
+              </p>
+            )}
+            <div className="table-scroll">
+              <table className="dataset-preview-table">
+                <thead>
                   <tr>
-                    <td colSpan={preview.columns.length}>This dataset has no rows.</td>
+                    {preview.columns.map((column) => <th key={column.name}>{column.name}</th>)}
+                    {canMutateRows && <th className="row-actions-column">Actions</th>}
                   </tr>
-                ) : (
-                  preview.rows.map((row, index) => (
-                    <tr key={index}>
-                      {preview.columns.map((column) => (
-                        <td key={column.name}>{formatCell(row[column.name])}</td>
-                      ))}
+                </thead>
+                <tbody>
+                  {preview.rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={preview.columns.length + (canMutateRows ? 1 : 0)}>
+                        This dataset has no rows.
+                      </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ) : (
+                    preview.rows.map((row, index) => {
+                      const rowId = preview.row_ids?.[index];
+                      return (
+                        <tr key={rowId ?? index}>
+                          {preview.columns.map((column) => (
+                            <td key={column.name}>{formatCell(row[column.name])}</td>
+                          ))}
+                          {canMutateRows && rowId !== undefined && (
+                            <td className="row-actions-column">
+                              <DatasetRowActions
+                                dataset={preview}
+                                rowId={rowId}
+                                row={row}
+                                onUpdateRow={onUpdateRow}
+                                onDeleteRow={onDeleteRow}
+                              />
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
+      {rowEntryDataset && (
+        <DatasetRowEntryDialog
+          dataset={rowEntryDataset}
+          mode="add"
+          onSave={onAddRow}
+          onClose={() => setRowEntryDataset(null)}
+        />
+      )}
       <form className="query-form" onSubmit={onSubmit}>
-        <label htmlFor="natural-language-query">Your question</label>
+        <label htmlFor="natural-language-query">ASK QUERY</label>
         <textarea
           id="natural-language-query"
           value={question}
@@ -1604,13 +2033,13 @@ function QueryWorkspace({
             className="upload-button"
             disabled={asking || materializing || !question.trim()}
           >
-            {asking ? "Generating..." : "Ask QueryPilot"}
+            {asking ? "Running..." : "Run Query"}
           </button>
         </div>
       </form>
 
       {result && (
-        <div className="query-result">
+        <div className="query-result" ref={queryResultRef}>
           <div className={`query-status ${result.status}`}>
             {result.status.replaceAll("_", " ")}
             {result.execution_time_ms > 0 && ` · ${result.execution_time_ms} ms`}

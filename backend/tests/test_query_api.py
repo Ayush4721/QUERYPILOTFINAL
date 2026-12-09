@@ -1720,7 +1720,7 @@ def test_ambiguous_dataset_write_requests_named_clarification(client):
     ).json()["rows"][0]["department"] == "Sales"
 
 
-def test_ambiguous_select_column_requests_dataset_clarification(client):
+def test_ambiguous_select_column_uses_duckdb_binder_error(client):
     assert _upload_overlapping_department_datasets(client).status_code == 201
     stub = StubGeminiService(
         GeneratedQuery(
@@ -1742,9 +1742,48 @@ def test_ambiguous_select_column_requests_dataset_clarification(client):
 
     assert response.status_code == 200
     result = response.json()
-    assert result["status"] == "needs_clarification"
-    assert "employees.csv" in result["clarification_question"]
-    assert "departments.csv" in result["clarification_question"]
+    assert result["status"] == "error"
+    assert "Binder Error" in result["error"]
+    assert "department" in result["error"]
+
+
+def test_query_endpoint_executes_duckdb_native_table_function(client):
+    assert upload_sales(client).status_code == 201
+    stub = StubGeminiService(
+        GeneratedQuery(
+            operation_type="select",
+            sql="SELECT * FROM range(3)",
+            explanation="Returns a DuckDB-generated range.",
+            clarification_question="",
+        )
+    )
+
+    response = post_with_gemini(client, stub)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "executed"
+    assert result["rows"] == [{"range": 0}, {"range": 1}, {"range": 2}]
+
+
+def test_query_endpoint_returns_duckdb_binder_error(client):
+    assert upload_sales(client).status_code == 201
+    stub = StubGeminiService(
+        GeneratedQuery(
+            operation_type="select",
+            sql="SELECT missing_column FROM sales",
+            explanation="Attempts to select an unknown column.",
+            clarification_question="",
+        )
+    )
+
+    response = post_with_gemini(client, stub)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "error"
+    assert "Binder Error" in result["error"]
+    assert "missing_column" in result["error"]
 
 
 @pytest.mark.parametrize(
@@ -1915,10 +1954,6 @@ def test_query_endpoint_asks_when_join_evidence_is_weak(
         ("SELECT read_text('secret.txt') FROM sales", "not allowed"),
         ("SELECT getenv('GEMINI_API_KEY') FROM sales", "not allowed"),
         ("SELECT http_get('https://example.com') FROM sales", "not allowed"),
-        (
-            "SELECT id FROM sales s JOIN orders o ON s.id = o.id",
-            "ambiguous",
-        ),
     ],
 )
 def test_sql_validator_rejects_unsafe_or_unsupported_sql(sql, message):
@@ -1939,10 +1974,8 @@ def test_sql_validator_preserves_select_structure_for_fetch_time_limits():
     capped = validate_select_sql(
         "SELECT id FROM sales LIMIT 10000",
         schemas,
-        max_select_limit=5,
     )
     assert capped.sql.endswith("LIMIT 10000")
-    assert capped.execution_sql == ""
 
     aggregate = validate_select_sql("SELECT COUNT(*) AS total FROM sales", schemas)
     assert "LIMIT" not in aggregate.sql.upper()

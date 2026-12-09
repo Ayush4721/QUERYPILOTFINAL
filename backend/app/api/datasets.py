@@ -2,7 +2,7 @@ import re
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
@@ -11,12 +11,16 @@ from app.models.schemas import (
     DeleteAllDatasetsResponse,
     DatasetModel,
     DatasetPreviewResponse,
+    DatasetRowRequest,
+    DatasetRowUpdateRequest,
     DeleteDatasetResponse,
     MutationConfirmationRequest,
 )
 from app.services.dataset_manager import (
     DatasetManager,
     DatasetExportLimitError,
+    DatasetRowInsertError,
+    DatasetRowMutationError,
     MutationConfirmationError,
     get_dataset_manager,
 )
@@ -57,6 +61,61 @@ def preview_dataset(
     if preview is None:
         raise HTTPException(status_code=404, detail="Dataset not found.")
     return DatasetPreviewResponse.model_validate(preview)
+
+
+@router.post("/{table_name}/rows", response_model=DatasetModel, status_code=201)
+def insert_dataset_row(
+    table_name: str,
+    request: DatasetRowRequest,
+    workspace_id: Annotated[UUID, Header(alias="X-Workspace-ID")],
+    manager: Annotated[DatasetManager, Depends(get_dataset_manager)],
+) -> DatasetModel:
+    try:
+        dataset = manager.insert_row(workspace_id, table_name, request.values)
+    except DatasetRowInsertError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Dataset not found.")
+    return DatasetModel.model_validate(dataset)
+
+
+@router.patch(
+    "/{table_name}/rows/{row_id}", response_model=DatasetModel
+)
+def update_dataset_row(
+    table_name: str,
+    row_id: Annotated[int, Path(ge=0)],
+    request: DatasetRowUpdateRequest,
+    workspace_id: Annotated[UUID, Header(alias="X-Workspace-ID")],
+    manager: Annotated[DatasetManager, Depends(get_dataset_manager)],
+) -> DatasetModel:
+    try:
+        dataset = manager.update_row(
+            workspace_id, table_name, row_id, request.values
+        )
+    except DatasetRowMutationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Dataset or row not found.")
+    return DatasetModel.model_validate(dataset)
+
+
+@router.delete(
+    "/{table_name}/rows/{row_id}", response_model=DatasetModel
+)
+def delete_dataset_row(
+    table_name: str,
+    row_id: Annotated[int, Path(ge=0)],
+    workspace_id: Annotated[UUID, Header(alias="X-Workspace-ID")],
+    manager: Annotated[DatasetManager, Depends(get_dataset_manager)],
+) -> DatasetModel:
+    try:
+        dataset = manager.delete_row(workspace_id, table_name, row_id)
+    except DatasetRowMutationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Dataset or row not found.")
+    return DatasetModel.model_validate(dataset)
 
 
 @router.get("/{table_name}/download")

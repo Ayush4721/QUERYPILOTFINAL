@@ -41,6 +41,14 @@ class DatasetExportLimitError(ValueError):
     """Raised when a dataset cannot fit in a supported export format."""
 
 
+class DatasetRowInsertError(ValueError):
+    """Raised when a row does not match the dataset schema or data types."""
+
+
+class DatasetRowMutationError(ValueError):
+    """Raised when a row-level update or deletion cannot be performed."""
+
+
 class QueryTimeoutError(TimeoutError):
     """Raised when a read query exceeds its configured time limit."""
 
@@ -92,6 +100,14 @@ class DatasetManager:
                 if not read_only:
                     self._ensure_catalog(connection)
                 if read_only or lock_external_access:
+                    settings = get_settings()
+                    connection.execute(
+                        "SET memory_limit = ?",
+                        [f"{settings.query_memory_limit_mb}MB"],
+                    )
+                    connection.execute(
+                        "SET threads = ?", [settings.query_threads]
+                    )
                     connection.execute("SET enable_external_access = false")
                     connection.execute("SET lock_configuration = true")
                 yield connection
@@ -728,25 +744,239 @@ class DatasetManager:
                 return None
 
             quoted_table = self._quote_identifier(metadata[0])
-            result = connection.execute(
-                f"SELECT * FROM {quoted_table} LIMIT ? OFFSET ?",
-                [limit, offset],
-            )
-            names = [column[0] for column in result.description]
-            rows = [
-                {
-                    name: self._serialize_value(value)
-                    for name, value in zip(names, values)
-                }
-                for values in result.fetchall()
-            ]
+            table_columns = json.loads(metadata[5])
+            row_ids: list[int] | None
+            if any(
+                column["name"].casefold() == "rowid"
+                for column in table_columns
+            ):
+                row_ids = None
+                result = connection.execute(
+                    f"SELECT * FROM {quoted_table} LIMIT ? OFFSET ?",
+                    [limit, offset],
+                )
+                names = [column[0] for column in result.description]
+                rows = [
+                    {
+                        name: self._serialize_value(value)
+                        for name, value in zip(names, values)
+                    }
+                    for values in result.fetchall()
+                ]
+            else:
+                result = connection.execute(
+                    f"""
+                    SELECT rowid AS "__querypilot_row_id", *
+                    FROM {quoted_table}
+                    LIMIT ? OFFSET ?
+                    """,
+                    [limit, offset],
+                )
+                fetched_rows = result.fetchall()
+                row_ids = [int(values[0]) for values in fetched_rows]
+                names = [column[0] for column in result.description[1:]]
+                rows = [
+                    {
+                        name: self._serialize_value(value)
+                        for name, value in zip(names, values[1:])
+                    }
+                    for values in fetched_rows
+                ]
         return {
             **self._record_from_row(metadata),
-            "columns": json.loads(metadata[5]),
+            "columns": table_columns,
             "rows": rows,
+            "row_ids": row_ids,
             "limit": limit,
             "offset": offset,
         }
+
+    def insert_row(
+        self, workspace_id: UUID, table_name: str, values: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        with self._connection(workspace_id) as connection:
+            metadata = connection.execute(
+                f'SELECT table_name FROM "{CATALOG_TABLE}" WHERE table_name = ?',
+                [table_name],
+            ).fetchone()
+            if metadata is None:
+                return None
+
+            actual_table_name = str(metadata[0])
+            quoted_table = self._quote_identifier(actual_table_name)
+            columns = [
+                str(column[0])
+                for column in connection.execute(
+                    f"DESCRIBE {quoted_table}"
+                ).fetchall()
+            ]
+            if set(values) != set(columns):
+                raise DatasetRowInsertError(
+                    "Provide a value for every dataset column."
+                )
+
+            quoted_columns = ", ".join(
+                self._quote_identifier(column) for column in columns
+            )
+            placeholders = ", ".join("?" for _ in columns)
+            connection.execute("BEGIN TRANSACTION")
+            try:
+                connection.execute(
+                    f"INSERT INTO {quoted_table} ({quoted_columns}) "
+                    f"VALUES ({placeholders})",
+                    [values[column] for column in columns],
+                )
+                connection.execute(
+                    f"""
+                    UPDATE "{CATALOG_TABLE}"
+                    SET row_count = row_count + 1, text_cache_revision = ?
+                    WHERE table_name = ?
+                    """,
+                    [uuid4().hex, actual_table_name],
+                )
+                connection.execute("COMMIT")
+            except duckdb.Error as error:
+                connection.execute("ROLLBACK")
+                raise DatasetRowInsertError(
+                    "Could not add the row. Check that each value matches its column type."
+                ) from error
+
+        self.invalidate_text_value_cache(workspace_id, actual_table_name)
+        dataset = self.get_dataset(workspace_id, actual_table_name)
+        if dataset is None:
+            raise RuntimeError("Updated dataset metadata could not be loaded.")
+        return dataset
+
+    def update_row(
+        self,
+        workspace_id: UUID,
+        table_name: str,
+        row_id: int,
+        values: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        with self._connection(workspace_id) as connection:
+            metadata = connection.execute(
+                f'SELECT table_name FROM "{CATALOG_TABLE}" WHERE table_name = ?',
+                [table_name],
+            ).fetchone()
+            if metadata is None:
+                return None
+
+            actual_table_name = str(metadata[0])
+            quoted_table = self._quote_identifier(actual_table_name)
+            columns = [
+                str(column[0])
+                for column in connection.execute(
+                    f"DESCRIBE {quoted_table}"
+                ).fetchall()
+            ]
+            if any(column.casefold() == "rowid" for column in columns):
+                raise DatasetRowMutationError(
+                    "Row-level actions are unavailable for tables with a 'rowid' column."
+                )
+            if set(values) != set(columns):
+                raise DatasetRowMutationError(
+                    "Provide a value for every dataset column."
+                )
+
+            assignments = ", ".join(
+                f"{self._quote_identifier(column)} = ?" for column in columns
+            )
+            connection.execute("BEGIN TRANSACTION")
+            try:
+                exists = connection.execute(
+                    f"SELECT 1 FROM {quoted_table} WHERE rowid = ?",
+                    [row_id],
+                ).fetchone()
+                if exists is None:
+                    connection.execute("ROLLBACK")
+                    return None
+                connection.execute(
+                    f"UPDATE {quoted_table} SET {assignments} WHERE rowid = ?",
+                    [*[values[column] for column in columns], row_id],
+                )
+                connection.execute(
+                    f"""
+                    UPDATE "{CATALOG_TABLE}"
+                    SET text_cache_revision = ?
+                    WHERE table_name = ?
+                    """,
+                    [uuid4().hex, actual_table_name],
+                )
+                connection.execute("COMMIT")
+            except duckdb.Error as error:
+                connection.execute("ROLLBACK")
+                raise DatasetRowMutationError(
+                    "Could not update the row. Check that each value matches its column type."
+                ) from error
+
+        self.invalidate_text_value_cache(workspace_id, actual_table_name)
+        dataset = self.get_dataset(workspace_id, actual_table_name)
+        if dataset is None:
+            raise RuntimeError("Updated dataset metadata could not be loaded.")
+        return dataset
+
+    def delete_row(
+        self, workspace_id: UUID, table_name: str, row_id: int
+    ) -> dict[str, Any] | None:
+        with self._connection(workspace_id) as connection:
+            metadata = connection.execute(
+                f'SELECT table_name FROM "{CATALOG_TABLE}" WHERE table_name = ?',
+                [table_name],
+            ).fetchone()
+            if metadata is None:
+                return None
+
+            actual_table_name = str(metadata[0])
+            quoted_table = self._quote_identifier(actual_table_name)
+            columns = [
+                str(column[0])
+                for column in connection.execute(
+                    f"DESCRIBE {quoted_table}"
+                ).fetchall()
+            ]
+            if any(column.casefold() == "rowid" for column in columns):
+                raise DatasetRowMutationError(
+                    "Row-level actions are unavailable for tables with a 'rowid' column."
+                )
+
+            connection.execute("BEGIN TRANSACTION")
+            try:
+                exists = connection.execute(
+                    f"SELECT 1 FROM {quoted_table} WHERE rowid = ?",
+                    [row_id],
+                ).fetchone()
+                if exists is None:
+                    connection.execute("ROLLBACK")
+                    return None
+                connection.execute(
+                    f"DELETE FROM {quoted_table} WHERE rowid = ?",
+                    [row_id],
+                )
+                connection.execute(
+                    f"""
+                    UPDATE "{CATALOG_TABLE}"
+                    SET row_count = CASE
+                        WHEN row_count > 0 THEN row_count - 1
+                        ELSE 0
+                    END,
+                    text_cache_revision = ?
+                    WHERE table_name = ?
+                    """,
+                    [uuid4().hex, actual_table_name],
+                )
+                connection.execute("COMMIT")
+            except duckdb.Error as error:
+                connection.execute("ROLLBACK")
+                raise DatasetRowMutationError(
+                    "Could not delete the row."
+                ) from error
+
+        self.invalidate_text_value_cache(workspace_id, actual_table_name)
+        dataset = self.get_dataset(workspace_id, actual_table_name)
+        if dataset is None:
+            raise RuntimeError("Updated dataset metadata could not be loaded.")
+        return dataset
 
     @staticmethod
     def _export_value(value: Any, *, excel: bool) -> Any:

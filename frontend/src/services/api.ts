@@ -30,6 +30,7 @@ export interface Dataset {
 
 export interface DatasetPreview extends Dataset {
   rows: Array<Record<string, unknown>>;
+  row_ids: number[] | null;
   limit: number;
   offset: number;
 }
@@ -196,6 +197,30 @@ export const api = {
   preview: (tableName: string, offset = 0, limit = 50) =>
     request<DatasetPreview>(
       `/api/datasets/${encodeURIComponent(tableName)}/preview?limit=${limit}&offset=${offset}`,
+    ),
+  insertDatasetRow: (tableName: string, values: Record<string, unknown>) =>
+    request<Dataset>(`/api/datasets/${encodeURIComponent(tableName)}/rows`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values }),
+    }),
+  updateDatasetRow: (
+    tableName: string,
+    rowId: number,
+    values: Record<string, unknown>,
+  ) =>
+    request<Dataset>(
+      `/api/datasets/${encodeURIComponent(tableName)}/rows/${rowId}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values }),
+      },
+    ),
+  deleteDatasetRow: (tableName: string, rowId: number) =>
+    request<Dataset>(
+      `/api/datasets/${encodeURIComponent(tableName)}/rows/${rowId}`,
+      { method: "DELETE" },
     ),
   query: (question: string, activeTable?: string) =>
     request<QueryResponse>("/api/query", {
